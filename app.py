@@ -71,6 +71,14 @@ def safe_redirect_target(target, default_url):
         return target
     return default_url
 
+def _is_api_or_mutation_request():
+    return (
+        request.method != "GET"
+        or request.is_json
+        or request.headers.get("X-Requested-With") == "XMLHttpRequest"
+        or "application/json" in request.headers.get("Accept", "")
+    )
+
 def student_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -80,6 +88,8 @@ def student_required(f):
         session_role = (session.get("role") or "").strip().lower()
         if session_role != "student":
             if session_role == "admin":
+                if _is_api_or_mutation_request():
+                    abort(403, description="Access denied: Student account required.")
                 flash("Access denied: Student account required.", "danger")
                 return redirect(url_for("admin_dashboard"))
             session.clear()
@@ -90,6 +100,8 @@ def student_required(f):
         db_role = (user.get("role") or "").strip().lower() if user else ""
         if not user or db_role != "student":
             session.clear()
+            if _is_api_or_mutation_request():
+                abort(403, description="Access denied: Student account required.")
             flash("Access denied: Student account required.", "danger")
             return redirect(url_for("login"))
         if user["status"] != "approved":
@@ -113,15 +125,21 @@ def admin_required(f):
         session_role = (session.get("role") or "").strip().lower()
         if session_role != "admin":
             if session_role == "student":
+                if _is_api_or_mutation_request():
+                    abort(403, description="Access denied: Administrator permissions required.")
                 flash("Access denied: Administrator permissions required.", "danger")
                 return redirect(url_for("student_dashboard"))
             session.clear()
+            if _is_api_or_mutation_request():
+                abort(403, description="Access denied: Administrator permissions required.")
             flash("Please sign in with an administrator account.", "warning")
             return redirect(url_for("admin_login"))
         user = db.query_one("SELECT role, status FROM users WHERE id = %s", (session["user_id"],))
         db_role = (user.get("role") or "").strip().lower() if user else ""
         if not user or db_role != "admin" or user.get("status") != "approved":
             session.clear()
+            if _is_api_or_mutation_request():
+                abort(403, description="Access denied: Unauthorized administrator session.")
             flash("Access denied: Unauthorized administrator session.", "danger")
             return redirect(url_for("admin_login"))
         return f(*args, **kwargs)

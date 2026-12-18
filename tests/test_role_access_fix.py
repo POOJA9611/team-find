@@ -91,13 +91,12 @@ class TestRoleAccessFix(unittest.TestCase):
             data={"decision": "approve", "csrf_token": csrf},
             follow_redirects=False,
         )
-        self.assertEqual(res_api.status_code, 302)
-        self.assertIn("/student/dashboard", res_api.headers.get("Location", ""))
+        self.assertEqual(res_api.status_code, 403)
 
         after_user = db.query_one("SELECT status FROM users WHERE id = %s", (pending_user["id"],))
         self.assertEqual(after_user["status"], original_status)
 
-    def test_04_logout_admin_then_login_student_never_retains_admin_role(self):
+    def test_04_logout_admin_then_login_student_and_back_to_admin(self):
         # 1. Log in as Admin
         res_admin = self.login_via_portal("admin@college.edu", "AdminSecure@2026")
         self.assertIn("Administrator Executive Dashboard", res_admin.get_data(as_text=True))
@@ -122,6 +121,16 @@ class TestRoleAccessFix(unittest.TestCase):
         self.assertIn("Welcome, Maya Patel!", res_refresh.get_data(as_text=True))
         self.assertIn('<span class="nav-brand-badge">student</span>', res_refresh.get_data(as_text=True))
         self.assertIn("no-store", res_refresh.headers.get("Cache-Control", ""))
+
+        # 5. Student logout -> Admin login shows Admin dashboard
+        csrf2 = self.set_csrf(self.client)
+        self.client.post("/logout", data={"csrf_token": csrf2}, follow_redirects=True)
+        res_admin2 = self.login_via_portal("bharadwajpoojar@gmail.com", "Pooja_@ranganath9611")
+        admin2_html = res_admin2.get_data(as_text=True)
+        self.assertIn("Administrator Executive Dashboard", admin2_html)
+        self.assertIn('<span class="nav-brand-badge">admin</span>', admin2_html)
+        with self.client.session_transaction() as sess:
+            self.assertEqual(sess.get("role"), "admin")
 
     def test_05_student_post_login_while_admin_session_active_does_not_inherit_admin(self):
         # Admin logs in without logging out
