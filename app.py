@@ -30,6 +30,15 @@ def get_csrf_token():
 def inject_csrf():
     return dict(csrf_token=get_csrf_token, get_csrf_token=get_csrf_token)
 
+@app.after_request
+def add_no_cache_headers(response):
+    """Prevent browsers from caching authenticated pages or stale login forms across role switches."""
+    if response.content_type and "text/html" in response.content_type:
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
 @app.before_request
 def csrf_protect():
     if request.method == "POST":
@@ -68,16 +77,26 @@ def student_required(f):
         if "user_id" not in session:
             flash("Please sign in to access this page.", "warning")
             return redirect(url_for("login"))
-        if session.get("role") != "student":
-            flash("Access denied: Student account required.", "danger")
-            return redirect(url_for("admin_dashboard"))
-        # Validate account status on every protected request (Section 6)
-        user = db.query_one("SELECT status FROM users WHERE id = %s", (session["user_id"],))
-        if not user or user["status"] != "approved":
+        session_role = (session.get("role") or "").strip().lower()
+        if session_role != "student":
+            if session_role == "admin":
+                flash("Access denied: Student account required.", "danger")
+                return redirect(url_for("admin_dashboard"))
             session.clear()
-            if user and user["status"] == "pending":
+            flash("Please sign in with a valid student account.", "warning")
+            return redirect(url_for("login"))
+        # Validate account role and status on every protected request (Section 6)
+        user = db.query_one("SELECT role, status FROM users WHERE id = %s", (session["user_id"],))
+        db_role = (user.get("role") or "").strip().lower() if user else ""
+        if not user or db_role != "student":
+            session.clear()
+            flash("Access denied: Student account required.", "danger")
+            return redirect(url_for("login"))
+        if user["status"] != "approved":
+            session.clear()
+            if user["status"] == "pending":
                 flash("Your account is awaiting Admin approval. You will be able to log in after your account is approved.", "warning")
-            elif user and user["status"] == "rejected":
+            elif user["status"] == "rejected":
                 flash("Your registration request was rejected by the Admin. Please contact the college project administrator for further information.", "error")
             else:
                 flash("Account not found or access revoked.", "error")
@@ -91,11 +110,17 @@ def admin_required(f):
         if "user_id" not in session:
             flash("Please sign in to access this page.", "warning")
             return redirect(url_for("admin_login"))
-        if session.get("role") != "admin":
-            flash("Access denied: Administrator permissions required.", "danger")
-            return redirect(url_for("student_dashboard"))
+        session_role = (session.get("role") or "").strip().lower()
+        if session_role != "admin":
+            if session_role == "student":
+                flash("Access denied: Administrator permissions required.", "danger")
+                return redirect(url_for("student_dashboard"))
+            session.clear()
+            flash("Please sign in with an administrator account.", "warning")
+            return redirect(url_for("admin_login"))
         user = db.query_one("SELECT role, status FROM users WHERE id = %s", (session["user_id"],))
-        if not user or user["role"] != "admin" or user.get("status") != "approved":
+        db_role = (user.get("role") or "").strip().lower() if user else ""
+        if not user or db_role != "admin" or user.get("status") != "approved":
             session.clear()
             flash("Access denied: Unauthorized administrator session.", "danger")
             return redirect(url_for("admin_login"))
@@ -355,49 +380,73 @@ def check_and_trigger_team_formation_originality(project_id: int):
 @app.route("/")
 def index():
     if "user_id" in session:
-        if session.get("role") == "admin":
+        session_role = (session.get("role") or "").strip().lower()
+        if session_role == "admin":
             return redirect(url_for("admin_dashboard"))
-        return redirect(url_for("student_dashboard"))
+        elif session_role == "student":
+            return redirect(url_for("student_dashboard"))
+        session.clear()
     return redirect(url_for("login"))
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if "user_id" in session:
+    if request.method == "GET" and "user_id" in session:
         return redirect(url_for("index"))
 
     if request.method == "POST":
+        # Never allow a new login attempt to inherit a previous session (e.g. an Admin session)
+        for key in ("user_id", "role", "email", "name"):
+            session.pop(key, None)
+
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
 
-        user = db.query_one("SELECT * FROM users WHERE email = %s", (email,))
+        user = db.query_one("SELECT * FROM users WHERE LOWER(email) = %s", (email,))
         if not user or not check_password_hash(user["password_hash"], password):
             flash("Invalid email or password. Please verify your credentials.", "error")
             return render_template("login.html")
 
-        # Approval Check (Section 3)
-        if user["role"] == "student":
-            if user["status"] == "pending":
+        user_role = (user.get("role") or "").strip().lower()
+
+        if user_role == "student":
+            # Approval Check (Section 3)
+            if user.get("status") == "pending":
                 flash("Your account is awaiting Admin approval. You will be able to log in after your account is approved.", "warning")
                 return render_template("login.html", pending_email=email)
-            elif user["status"] == "rejected":
+            elif user.get("status") == "rejected":
                 flash("Your registration request was rejected by the Admin. Please contact the college project administrator for further information.", "error")
                 return render_template("login.html", rejected_email=email)
+            elif user.get("status") != "approved":
+                flash("Your student account is not active. Please contact the administrator.", "error")
+                return render_template("login.html")
 
-        # Successful login: Establish session
-        session.clear()
-        session["user_id"] = user["id"]
-        session["role"] = user["role"]
-        session["email"] = user["email"]
-
-        if user["role"] == "student":
+            session.clear()
+            session["user_id"] = user["id"]
+            session["role"] = "student"
+            session["email"] = user["email"]
             profile = db.query_one("SELECT name FROM student_profiles WHERE user_id = %s", (user["id"],))
             session["name"] = profile["name"] if profile else user["email"]
             flash(f"Welcome back, {session['name']}!", "success")
             return redirect(url_for("student_dashboard"))
-        else:
+
+        elif user_role == "admin":
+            if user.get("status") != "approved":
+                flash("Administrator account is inactive. Please contact system support.", "error")
+                return render_template("login.html")
+
+            session.clear()
+            session["user_id"] = user["id"]
+            session["role"] = "admin"
+            session["email"] = user["email"]
             session["name"] = "Administrator"
             flash("Logged in successfully to Admin Dashboard.", "success")
             return redirect(url_for("admin_dashboard"))
+
+        else:
+            # Never default missing or unknown roles to Admin
+            session.clear()
+            flash("Invalid account role configuration. Please contact the system administrator.", "error")
+            return render_template("login.html")
 
     return render_template("login.html")
 
@@ -405,11 +454,13 @@ def login():
 def admin_login():
     """Dedicated administrative login endpoint accessed via the discreet icon."""
     if "user_id" in session:
-        if session.get("role") == "admin":
+        session_role = (session.get("role") or "").strip().lower()
+        if session_role == "admin":
             return redirect(url_for("admin_dashboard"))
-        else:
+        elif session_role == "student":
             flash("Access denied: You are signed in with a student account. Please sign out before accessing the Admin Portal.", "danger")
             return redirect(url_for("student_dashboard"))
+        session.clear()
 
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
@@ -419,12 +470,13 @@ def admin_login():
             flash("Please enter both administrator email and password.", "error")
             return render_template("admin/login.html")
 
-        user = db.query_one("SELECT * FROM users WHERE email = %s", (email,))
+        user = db.query_one("SELECT * FROM users WHERE LOWER(email) = %s", (email,))
         if not user or not check_password_hash(user["password_hash"], password):
             flash("Invalid administrator credentials. Please verify your email and password.", "error")
             return render_template("admin/login.html")
 
-        if user["role"] != "admin":
+        user_role = (user.get("role") or "").strip().lower()
+        if user_role != "admin":
             flash("Access denied: This portal is restricted to authorized administrators.", "error")
             return render_template("admin/login.html")
 

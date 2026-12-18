@@ -13,7 +13,7 @@
       <a href="{% if session.get('role') == 'admin' %}{{ url_for('admin_dashboard') }}{% elif session.get('role') == 'student' %}{{ url_for('student_dashboard') }}{% else %}{{ url_for('login') }}{% endif %}" class="nav-brand">
         <span>Student Project Finder</span>
       </a>
-      {% if session.get('role') %}
+      {% if session.get('user_id') and session.get('role') in ('admin', 'student') %}
         <span class="nav-brand-badge">{{ session.get('role') }}</span>
       {% endif %}
     </div>
