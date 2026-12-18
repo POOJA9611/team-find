@@ -205,6 +205,12 @@ class TestRoleAccessFix(unittest.TestCase):
         self.assertEqual(res_stu.status_code, 302)
         self.assertIn("/login", res_stu.headers.get("Location", ""))
 
+    def test_09_setup_admin_does_not_overwrite_existing_student_role(self):
+        setup_admin(email="alex@student.edu", password="Student@2026")
+        alex = db.query_one("SELECT role, status FROM users WHERE email = 'alex@student.edu'")
+        self.assertIsNotNone(alex)
+        self.assertEqual(alex["role"], "student")
+
 
 if __name__ == "__main__":
     unittest.main()

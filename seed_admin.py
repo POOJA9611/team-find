@@ -28,8 +28,12 @@ def setup_admin(email=None, password=None):
 
         existing = db.query_one("SELECT id, email, role, status FROM users WHERE LOWER(email) = %s", (target_email,))
         if existing:
+            existing_role = (existing.get("role") or "").strip().lower()
+            if existing_role != "admin":
+                print(f"[!] Skipped admin seed for '{target_email}': existing account has role '{existing_role}' and will not be overwritten.")
+                continue
             db.execute(
-                "UPDATE users SET password_hash = %s, role = 'admin', status = 'approved', updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                "UPDATE users SET password_hash = %s, status = 'approved', updated_at = CURRENT_TIMESTAMP WHERE id = %s AND role = 'admin'",
                 (pw_hash, existing['id'])
             )
             print(f"[+] Admin account verified/updated: {target_email} (Role: admin, Status: approved)")
