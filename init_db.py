@@ -19,31 +19,40 @@ def initialize_database():
     print("-" * 70)
 
     # Trigger schema verification & safe migration
-    if db.is_mysql:
-        print("[+] MySQL active: verifying and synchronizing schema...")
-        db._ensure_mysql_schema()
-        print("[+] MySQL tables verified:")
-        tables = db.query_all("SHOW TABLES")
-        for t in tables:
-            t_name = list(t.values())[0]
-            count = db.query_one(f"SELECT COUNT(*) as cnt FROM `{t_name}`")['cnt']
-            print(f"    - {t_name}: {count} records")
-    else:
-        print(f"[*] Note: MySQL server is currently not reachable on {Config.MYSQL_HOST}:{Config.MYSQL_PORT}.")
-        print(f"    Reason: {getattr(db, 'connection_error', 'Connection refused / port 3306 offline')}")
-        print(f"    Local fallback storage initialized at: {Config.SQLITE_PATH}")
-        tables = db.query_all("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
-        print("[+] Tables initialized:")
-        for t in tables:
-            t_name = t['name']
-            count = db.query_one(f"SELECT COUNT(*) as cnt FROM {t_name}")['cnt']
-            print(f"    - {t_name}: {count} records")
+    try:
+        if db.is_mysql:
+            print("[+] MySQL active: verifying and synchronizing schema...")
+            db._ensure_mysql_schema()
+            print("[+] MySQL tables verified:")
+            tables = db.query_all("SHOW TABLES")
+            for t in tables:
+                t_name = list(t.values())[0]
+                count = db.query_one(f"SELECT COUNT(*) as cnt FROM `{t_name}`")['cnt']
+                print(f"    - {t_name}: {count} records")
+        else:
+            print(f"[*] Note: MySQL server is currently not reachable on {Config.MYSQL_HOST}:{Config.MYSQL_PORT}.")
+            print(f"    Reason: {getattr(db, 'connection_error', 'Connection refused / port 3306 offline')}")
+            print(f"    Active Database Engine: SQLite fallback ({Config.SQLITE_PATH})")
+            if getattr(db, "schema_error", None):
+                raise RuntimeError(f"SQLite schema initialization failed: {db.schema_error}")
+            tables = db.query_all("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            print("[+] Tables initialized:")
+            for t in tables:
+                t_name = t['name']
+                count = db.query_one(f"SELECT COUNT(*) as cnt FROM {t_name}")['cnt']
+                print(f"    - {t_name}: {count} records")
+    except Exception as exc:
+        print(f"[!] Database schema initialization FAILED: {exc}")
+        sys.exit(1)
 
     print("-" * 70)
-    print("[*] Ensuring default administrator credentials exist...")
-    setup_admin()
+    print("[*] Checking administrator account configuration...")
+    admin_ok = setup_admin()
     print("=" * 70)
-    print("[+] Database initialization routine completed successfully!")
+    if admin_ok:
+        print("[+] Database initialization routine completed successfully!")
+    else:
+        print("[!] Database tables are ready, but administrator credentials need to be configured via ADMIN_EMAIL / ADMIN_PASSWORD in .env.")
     print("=" * 70)
 
 if __name__ == "__main__":

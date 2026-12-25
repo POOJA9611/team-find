@@ -13,13 +13,23 @@ USE student_project_finder;
 CREATE TABLE IF NOT EXISTS users (
     id INT AUTO_INCREMENT PRIMARY KEY,
     email VARCHAR(255) NOT NULL UNIQUE,
+    username VARCHAR(100) UNIQUE DEFAULT NULL,
     register_number VARCHAR(100) UNIQUE DEFAULT NULL,
     password_hash VARCHAR(255) NOT NULL,
     role ENUM('student', 'admin') NOT NULL DEFAULT 'student',
     status ENUM('pending', 'approved', 'rejected') NOT NULL DEFAULT 'pending',
+    email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    otp_hash VARCHAR(255) NULL,
+    otp_expiry DATETIME NULL,
+    otp_attempt_count INT NOT NULL DEFAULT 0,
+    otp_last_sent_at DATETIME NULL,
+    rejection_reason TEXT NULL,
+    password_reset_token_hash VARCHAR(255) NULL,
+    password_reset_expiry DATETIME NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_user_email (email),
+    INDEX idx_user_username (username),
     INDEX idx_user_register_number (register_number),
     INDEX idx_user_status (status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

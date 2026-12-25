@@ -28,10 +28,9 @@ echo [*] Python executable found: %PYTHON_CMD%
 :: Ensure UTF-8 output encoding
 set PYTHONIOENCODING=utf-8
 
-:: Initialize database & seed admin and demo accounts
-echo [*] Checking and initializing database and demo seed accounts...
+:: Verify database & preserve existing admin account (do NOT re-run seed_demo.py on every restart)
+echo [*] Checking database and preserving existing records...
 %PYTHON_CMD% seed_admin.py
-%PYTHON_CMD% seed_demo.py
 
 :: Read PORT from .env if defined (default 5000)
 set APP_PORT=5000

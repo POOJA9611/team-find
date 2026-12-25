@@ -96,7 +96,8 @@
 
     <!-- Right Column: Task Management -->
     <div style="display: flex; flex-direction: column; gap: 20px;">
-      <!-- Create Task Card -->
+      <!-- Create Task Card (Project Owner / Team Lead only) -->
+      {% if is_owner %}
       <div class="card">
         <h3 style="margin-bottom: 14px;">Add New Task</h3>
         <form method="POST" action="{{ url_for('create_task', project_id=project.id) }}">
@@ -154,6 +155,7 @@
           </div>
         </form>
       </div>
+      {% endif %}
 
       <!-- Task List Card -->
       <div class="card">
@@ -181,15 +183,21 @@
                     </div>
                   </div>
 
-                  <!-- Status Change Form -->
-                  <form method="POST" action="{{ url_for('update_task_status', task_id=t.id) }}">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                    <select name="status" class="form-select" style="font-size: 11px; padding: 4px 8px;" onchange="this.form.submit()">
-                      <option value="to_do" {% if t.status == 'to_do' %}selected{% endif %}>To Do</option>
-                      <option value="in_progress" {% if t.status == 'in_progress' %}selected{% endif %}>In Progress</option>
-                      <option value="completed" {% if t.status == 'completed' %}selected{% endif %}>Completed</option>
-                    </select>
-                  </form>
+                  <!-- Status Change Form (Team Lead or Assigned Member only) -->
+                  {% if is_owner or t.assigned_to == session.get('user_id') %}
+                    <form method="POST" action="{{ url_for('update_task_status', task_id=t.id) }}">
+                      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                      <select name="status" class="form-select" style="font-size: 11px; padding: 4px 8px;" onchange="this.form.submit()">
+                        <option value="to_do" {% if t.status == 'to_do' %}selected{% endif %}>To Do</option>
+                        <option value="in_progress" {% if t.status == 'in_progress' %}selected{% endif %}>In Progress</option>
+                        <option value="completed" {% if t.status == 'completed' %}selected{% endif %}>Completed</option>
+                      </select>
+                    </form>
+                  {% else %}
+                    <span class="badge {% if t.status == 'completed' %}badge-success{% elif t.status == 'in_progress' %}badge-warning{% else %}badge-gray{% endif %}" style="font-size: 11px;">
+                      {% if t.status == 'to_do' %}To Do{% elif t.status == 'in_progress' %}In Progress{% else %}Completed{% endif %}
+                    </span>
+                  {% endif %}
                 </div>
 
                 {% if t.description %}

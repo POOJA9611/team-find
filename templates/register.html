@@ -10,68 +10,109 @@
       <p class="subtitle">Submit your registration details for Administrator approval</p>
     </div>
 
-    <form method="POST" action="{{ url_for('register') }}">
+    <form method="POST" action="{{ url_for('register') }}" id="register-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      {% set fd = form_data or {} %}
 
       <div class="form-group">
         <label class="form-label" for="name">Full Name *</label>
-        <input type="text" id="name" name="name" class="form-input" required placeholder="e.g. Alex Chen">
+        <input type="text" id="name" name="name" class="form-input" required placeholder="e.g. Alex Chen" value="{{ fd.get('name', '') }}">
       </div>
 
-      <div class="form-group">
-        <label class="form-label" for="email">Student Email Address *</label>
-        <input type="email" id="email" name="email" class="form-input" required placeholder="alex.chen@student.edu">
-        <div class="form-help">Must be a valid student email address.</div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label class="form-label" for="email">Student Email Address *</label>
+          <input type="email" id="email" name="email" class="form-input" required placeholder="alex.chen@gmail.com" value="{{ fd.get('email', '') }}">
+          <div class="form-help">A real 6-digit verification OTP will be sent here.</div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="username">Username *</label>
+          <input type="text" id="username" name="username" class="form-input" required minlength="3" maxlength="30" pattern="[A-Za-z0-9_.\-]{3,30}" placeholder="e.g. alex_chen" autocomplete="username" value="{{ fd.get('username', '') }}">
+          <div class="form-help">3–30 chars (letters, digits, _, -, .). Must be unique.</div>
+        </div>
       </div>
 
       <div class="form-group">
         <label class="form-label" for="register_number">College Register Number *</label>
-        <input type="text" id="register_number" name="register_number" class="form-input" required placeholder="e.g. 21CS042 or REG-10492" autocomplete="off">
-        <div class="form-help">Official college student registration / roll number for manual verification.</div>
+        <input type="text" id="register_number" name="register_number" class="form-input" required placeholder="e.g. U18GH24S0163" autocomplete="off" value="{{ fd.get('register_number', '') }}">
+        <div class="form-help">Official college student registration / roll number for Admin verification.</div>
       </div>
 
-      <div class="form-group">
-        <label class="form-label" for="password">Create Password *</label>
-        <input type="password" id="password" name="password" class="form-input" required placeholder="Minimum 6 characters">
+      <div class="grid-2">
+        <div class="form-group">
+          <label class="form-label" for="password">Create Password *</label>
+          <input type="password" id="password" name="password" class="form-input" required minlength="8" autocomplete="new-password" placeholder="Min. 8 chars (Aa + 1/symbol)">
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="confirm_password">Confirm Password *</label>
+          <input type="password" id="confirm_password" name="confirm_password" class="form-input" required minlength="8" autocomplete="new-password" placeholder="Re-enter password">
+        </div>
+      </div>
+      <div class="form-help" style="margin-top: -10px; margin-bottom: 14px;">
+        Password must be at least 8 characters and include uppercase, lowercase, and a number or special character.
       </div>
 
       <div class="grid-2">
         <div class="form-group">
           <label class="form-label" for="department">Department / Branch *</label>
-          <input type="text" id="department" name="department" class="form-input" required placeholder="e.g. Computer Science">
+          <input type="text" id="department" name="department" class="form-input" required placeholder="e.g. Computer Science" value="{{ fd.get('department', '') }}">
         </div>
 
         <div class="form-group">
           <label class="form-label" for="semester">Current Semester *</label>
+          {% set selected_sem = fd.get('semester', 6)|int %}
           <select id="semester" name="semester" class="form-select" required>
-            <option value="1">Semester 1</option>
-            <option value="2">Semester 2</option>
-            <option value="3">Semester 3</option>
-            <option value="4">Semester 4</option>
-            <option value="5">Semester 5</option>
-            <option value="6" selected>Semester 6</option>
-            <option value="7">Semester 7</option>
-            <option value="8">Semester 8</option>
+            {% for s in range(1, 9) %}
+              <option value="{{ s }}" {% if selected_sem == s %}selected{% endif %}>Semester {{ s }}</option>
+            {% endfor %}
           </select>
         </div>
       </div>
 
       <div class="form-group">
         <label class="form-label" for="section">Section</label>
-        <input type="text" id="section" name="section" class="form-input" placeholder="e.g. Section A">
+        <input type="text" id="section" name="section" class="form-input" placeholder="e.g. Section A" value="{{ fd.get('section', '') }}">
       </div>
 
       <div class="form-group">
         <label class="form-label" for="bio">Profile Summary / Bio</label>
-        <textarea id="bio" name="bio" rows="2" class="form-textarea" placeholder="Brief technical summary..."></textarea>
+        <textarea id="bio" name="bio" rows="2" class="form-textarea" placeholder="Brief technical summary...">{{ fd.get('bio', '') }}</textarea>
       </div>
 
       <div style="margin-top: 24px;">
-        <button type="submit" class="btn btn-primary" style="width: 100%; padding: 12px;">
-          Submit Account Request
+        <button type="submit" id="register-submit-btn" class="btn btn-primary" style="width: 100%; padding: 12px;">
+          Register &amp; Send Email OTP
         </button>
       </div>
     </form>
+
+    <script>
+      (function () {
+        var form = document.getElementById('register-form');
+        var pw = document.getElementById('password');
+        var cpw = document.getElementById('confirm_password');
+        var btn = document.getElementById('register-submit-btn');
+        if (!form) return;
+        function syncMatch() {
+          if (cpw.value && pw.value !== cpw.value) {
+            cpw.setCustomValidity('Passwords do not match.');
+          } else {
+            cpw.setCustomValidity('');
+          }
+        }
+        pw.addEventListener('input', syncMatch);
+        cpw.addEventListener('input', syncMatch);
+        form.addEventListener('submit', function () {
+          syncMatch();
+          if (form.checkValidity() && btn) {
+            btn.disabled = true;
+            btn.textContent = 'Submitting & Sending OTP...';
+          }
+        });
+      })();
+    </script>
 
     <div style="margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--color-border); text-align: center; font-size: 13px;">
       <span style="color: var(--color-text-secondary);">Already registered?</span>

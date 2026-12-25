@@ -1,0 +1,154 @@
+{% extends "base.html" %}
+
+{% block title %}Verify Email OTP - Student Project Finder{% endblock %}
+
+{% block content %}
+<div style="max-width: 480px; margin: 36px auto 0 auto;">
+  <div class="card" style="padding: 32px 28px;">
+    <div style="text-align: center; margin-bottom: 22px;">
+      <h1>Verify Your Email</h1>
+      <p class="subtitle">Enter the 6-digit OTP sent to your student email address</p>
+    </div>
+
+    {% if not smtp_configured %}
+      <div class="alert alert-error" style="margin-bottom: 18px; font-size: 13px;">
+        <strong>Email Delivery Notice:</strong> SMTP credentials are not configured in <code>.env</code> yet ({{ smtp_error }}). Once configured, click <strong>Resend OTP</strong> below.
+      </div>
+    {% endif %}
+
+    {% if account_found %}
+      <div style="background: var(--color-bg); border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: 12px 14px; margin-bottom: 18px; font-size: 13px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span>Email: <strong>{{ email_value }}</strong></span>
+          {% if email_verified %}
+            <span class="badge badge-success">Verified</span>
+          {% else %}
+            <span class="badge badge-warning">Pending Verification</span>
+          {% endif %}
+        </div>
+        {% if not email_verified %}
+          <div style="margin-top: 8px; display: flex; justify-content: space-between; font-size: 12px; color: var(--color-text-secondary);">
+            <span>
+              OTP Expires in:
+              <strong id="otp-expiry-countdown" data-seconds="{{ expiry_seconds_left }}" style="color: var(--color-primary);">
+                {% if expiry_seconds_left > 0 %}{{ (expiry_seconds_left // 60) }}:{{ '%02d' % (expiry_seconds_left % 60) }}{% else %}Expired / Not sent{% endif %}
+              </strong>
+            </span>
+            <span>Attempts: <strong>{{ attempts_used }} / {{ max_attempts }}</strong></span>
+          </div>
+        {% endif %}
+      </div>
+    {% endif %}
+
+    <form method="POST" action="{{ url_for('verify_otp') }}" id="verify-otp-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+      <div class="form-group">
+        <label class="form-label" for="otp-email">Student Email Address *</label>
+        <input type="email" id="otp-email" name="email" class="form-input" required placeholder="name@gmail.com" value="{{ email_value }}">
+      </div>
+
+      <div class="form-group">
+        <label class="form-label" for="otp-code">6-Digit Verification OTP *</label>
+        <input type="text" id="otp-code" name="otp" class="form-input" required inputmode="numeric" pattern="\d{6}" maxlength="6" autocomplete="one-time-code" placeholder="Enter 6-digit code" style="letter-spacing: 0.25em; font-weight: 700; text-align: center; font-size: 18px;">
+        <div class="form-help">Valid for 5 minutes and single-use only. Admin approval happens after verification.</div>
+      </div>
+
+      <div style="margin-top: 20px;">
+        <button type="submit" id="verify-otp-btn" class="btn btn-primary" style="width: 100%; padding: 12px;">
+          Verify OTP
+        </button>
+      </div>
+    </form>
+
+    <form method="POST" action="{{ url_for('resend_otp') }}" id="resend-otp-form" style="margin-top: 12px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="email" id="resend-email-hidden" value="{{ email_value }}">
+      <button type="submit" id="resend-otp-btn" class="btn btn-outline" style="width: 100%; padding: 10px;" {% if cooldown_seconds_left > 0 %}disabled{% endif %}>
+        {% if cooldown_seconds_left > 0 %}
+          Resend OTP ({{ cooldown_seconds_left }}s)
+        {% else %}
+          Resend OTP
+        {% endif %}
+      </button>
+    </form>
+
+    <div style="margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--color-border); text-align: center; font-size: 13px;">
+      <a href="{{ url_for('check_registration_status', email=email_value) }}" style="color: var(--color-primary); font-weight: 600; text-decoration: none;">
+        Check Registration Status
+      </a>
+      <span style="margin: 0 8px; color: var(--color-border);">&bull;</span>
+      <a href="{{ url_for('login') }}" style="color: var(--color-text-secondary); text-decoration: underline;">
+        Return to Sign In
+      </a>
+    </div>
+  </div>
+</div>
+
+<script>
+  (function () {
+    var emailInput = document.getElementById('otp-email');
+    var resendHidden = document.getElementById('resend-email-hidden');
+    if (emailInput && resendHidden) {
+      emailInput.addEventListener('input', function () {
+        resendHidden.value = emailInput.value.trim();
+      });
+    }
+
+    var verifyForm = document.getElementById('verify-otp-form');
+    var verifyBtn = document.getElementById('verify-otp-btn');
+    if (verifyForm && verifyBtn) {
+      verifyForm.addEventListener('submit', function () {
+        if (verifyForm.checkValidity()) {
+          verifyBtn.disabled = true;
+          verifyBtn.textContent = 'Verifying OTP...';
+        }
+      });
+    }
+
+    var resendForm = document.getElementById('resend-otp-form');
+    var resendBtn = document.getElementById('resend-otp-btn');
+    if (resendForm && resendBtn) {
+      resendForm.addEventListener('submit', function () {
+        if (emailInput && resendHidden) {
+          resendHidden.value = emailInput.value.trim();
+        }
+        resendBtn.disabled = true;
+        resendBtn.textContent = 'Sending New OTP...';
+      });
+
+      var cooldownLeft = parseInt('{{ cooldown_seconds_left }}', 10) || 0;
+      if (cooldownLeft > 0) {
+        var cooldownTimer = setInterval(function () {
+          cooldownLeft -= 1;
+          if (cooldownLeft <= 0) {
+            clearInterval(cooldownTimer);
+            resendBtn.disabled = false;
+            resendBtn.textContent = 'Resend OTP';
+          } else {
+            resendBtn.textContent = 'Resend OTP (' + cooldownLeft + 's)';
+          }
+        }, 1000);
+      }
+    }
+
+    var expEl = document.getElementById('otp-expiry-countdown');
+    if (expEl) {
+      var expLeft = parseInt(expEl.getAttribute('data-seconds'), 10) || 0;
+      if (expLeft > 0) {
+        var expTimer = setInterval(function () {
+          expLeft -= 1;
+          if (expLeft <= 0) {
+            clearInterval(expTimer);
+            expEl.textContent = 'Expired';
+          } else {
+            var mins = Math.floor(expLeft / 60);
+            var secs = expLeft % 60;
+            expEl.textContent = mins + ':' + (secs < 10 ? '0' + secs : secs);
+          }
+        }, 1000);
+      }
+    }
+  })();
+</script>
+{% endblock %}

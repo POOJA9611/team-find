@@ -1,21 +1,123 @@
+import hashlib
 import json
+import logging
 import os
 import re
 import secrets
+import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from flask import (
     Flask, render_template, request, redirect, url_for,
-    session, flash, abort
+    session, flash, abort, jsonify
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 from config import Config
 from db import db
 from seed_admin import setup_admin
+from email_service import (
+    is_smtp_configured,
+    send_otp_email,
+    send_account_approval_email,
+    send_account_rejection_email,
+    send_password_reset_email,
+    send_password_changed_email,
+    send_event_notification_email,
+)
+
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 app.config.from_object(Config)
+
+
+@app.errorhandler(403)
+def handle_forbidden(error):
+    msg = getattr(error, "description", None) or "Access denied."
+    return f"Forbidden: {msg}", 403
+
+
+@app.errorhandler(404)
+def handle_not_found(error):
+    msg = getattr(error, "description", None) or "The requested page was not found."
+    return f"Not Found: {msg}", 404
+
+
+@app.errorhandler(500)
+def handle_internal_error(error):
+    logger.exception("Unhandled internal server error: %s", error)
+    return "An unexpected error occurred. Please try again later.", 500
+
+# In-memory sliding-window rate limiter store: {(bucket, key): [timestamps]}
+_RATE_LIMIT_STORE = {}
+
+def _utcnow():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+def _parse_db_dt(val):
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None)
+    s = str(val).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+def _check_rate_limit(bucket: str, key: str, max_attempts: int, window_seconds: int, record: bool = True) -> bool:
+    """Return True if allowed, False if rate-limit exceeded."""
+    now = time.time()
+    store_key = (bucket, (key or "").lower())
+    entries = [t for t in _RATE_LIMIT_STORE.get(store_key, []) if now - t < window_seconds]
+    if len(entries) >= max_attempts:
+        _RATE_LIMIT_STORE[store_key] = entries
+        return False
+    if record:
+        entries.append(now)
+    _RATE_LIMIT_STORE[store_key] = entries
+    return True
+
+def _clear_rate_limit(bucket: str, key: str):
+    _RATE_LIMIT_STORE.pop((bucket, (key or "").lower()), None)
+
+def is_valid_email(email: str) -> bool:
+    return bool(email and re.match(r"^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$", email))
+
+def is_valid_username(username: str) -> bool:
+    return bool(username and re.match(r"^[a-zA-Z0-9_.\-]{3,30}$", username) and re.search(r"[a-zA-Z]", username))
+
+def validate_password_strength(password: str):
+    if not password or len(password) < 8:
+        return False, "Password must be at least 8 characters long."
+    if not re.search(r"[A-Z]", password) or not re.search(r"[a-z]", password):
+        return False, "Password must contain both uppercase and lowercase letters."
+    if not (re.search(r"[0-9]", password) or re.search(r"[^A-Za-z0-9]", password)):
+        return False, "Password must include at least one number or special character."
+    return True, None
+
+def _hash_reset_token(raw_token: str) -> str:
+    return hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+
+def _send_verified_email_notification(user_id: int, subject: str, message_body: str):
+    """Best-effort workflow email delivery to a verified user email; never replaces create_notification."""
+    try:
+        row = db.query_one(
+            """SELECT u.email, u.email_verified, sp.name
+               FROM users u
+               LEFT JOIN student_profiles sp ON u.id = sp.user_id
+               WHERE u.id = %s""",
+            (user_id,)
+        )
+        if not row or not row.get("email") or not row.get("email_verified"):
+            return
+        send_event_notification_email(row["email"], subject, row.get("name") or "Student", message_body)
+    except Exception as exc:
+        print(f"Workflow email notification skipped ({type(exc).__name__})")
 
 # =====================================================================
 # Security Helpers & Decorators (Section 15)
@@ -95,8 +197,8 @@ def student_required(f):
             session.clear()
             flash("Please sign in with a valid student account.", "warning")
             return redirect(url_for("login"))
-        # Validate account role and status on every protected request (Section 6)
-        user = db.query_one("SELECT role, status FROM users WHERE id = %s", (session["user_id"],))
+        # Validate account role, email verification, and status on every protected request (Section 6)
+        user = db.query_one("SELECT role, status, email_verified FROM users WHERE id = %s", (session["user_id"],))
         db_role = (user.get("role") or "").strip().lower() if user else ""
         if not user or db_role != "student":
             session.clear()
@@ -104,6 +206,15 @@ def student_required(f):
                 abort(403, description="Access denied: Student account required.")
             flash("Access denied: Student account required.", "danger")
             return redirect(url_for("login"))
+        if not user.get("email_verified"):
+            pending_email = session.get("email")
+            session.clear()
+            if pending_email:
+                session["pending_verify_email"] = pending_email
+            if _is_api_or_mutation_request():
+                abort(403, description="Email verification required.")
+            flash("Please verify your email address with the OTP sent to your email.", "warning")
+            return redirect(url_for("verify_otp"))
         if user["status"] != "approved":
             session.clear()
             if user["status"] == "pending":
@@ -205,10 +316,12 @@ STOPWORDS = {
 }
 
 def normalize_skill(name: str) -> str:
-    """Normalize skill name: trim, lowercase check against aliases, proper title casing."""
-    if not name:
+    """Normalize skill name: trim, collapse internal whitespace, alias check, proper title casing."""
+    if not name or not isinstance(name, str):
         return ""
-    clean = name.strip()
+    clean = " ".join(name.strip().split())
+    if not clean:
+        return ""
     key = clean.lower()
     return SKILL_ALIASES.get(key, clean.title())
 
@@ -221,11 +334,66 @@ def parse_and_normalize_skills(skills_input) -> list:
     seen = set()
     result = []
     for item in items:
-        norm = normalize_skill(item)
+        norm = normalize_skill(str(item) if item is not None else "")
         if norm and norm.lower() not in seen:
             seen.add(norm.lower())
             result.append(norm)
     return result
+
+def calculate_skill_match(required_skills: list, candidate_skills: list) -> dict:
+    """
+    Calculate Smart Match percentage using the existing formula:
+        (matched distinct required skills / total distinct required skills) * 100
+    Safely normalizes whitespace, casing, aliases, empty values, duplicates, and zero division.
+    """
+    req_map = {}
+    for raw in (required_skills or []):
+        if raw is None:
+            continue
+        norm = normalize_skill(str(raw))
+        if norm:
+            key = norm.lower()
+            if key not in req_map:
+                req_map[key] = norm
+
+    cand_keys = set()
+    for raw in (candidate_skills or []):
+        if raw is None:
+            continue
+        norm = normalize_skill(str(raw))
+        if norm:
+            cand_keys.add(norm.lower())
+
+    total_req = len(req_map)
+    if total_req == 0:
+        return {
+            "total_required": 0,
+            "matched_skills": [],
+            "missing_skills": [],
+            "match_percentage": None,
+            "match_rating": "N/A",
+        }
+
+    matched_skills = [label for key, label in req_map.items() if key in cand_keys]
+    missing_skills = [label for key, label in req_map.items() if key not in cand_keys]
+    match_pct = int(round((len(matched_skills) / total_req) * 100))
+
+    if match_pct >= 80:
+        rating = "Excellent Match"
+    elif match_pct >= 60:
+        rating = "Good Match"
+    elif match_pct >= 40:
+        rating = "Partial Match"
+    else:
+        rating = "Low Match"
+
+    return {
+        "total_required": total_req,
+        "matched_skills": matched_skills,
+        "missing_skills": missing_skills,
+        "match_percentage": match_pct,
+        "match_rating": rating,
+    }
 
 def tokenize_text(text: str) -> set:
     """Extract clean normalized unique word tokens for Jaccard similarity."""
@@ -413,35 +581,60 @@ def login():
 
     if request.method == "POST":
         # Never allow a new login attempt to inherit a previous session (e.g. an Admin session)
-        for key in ("user_id", "role", "email", "name"):
+        for key in ("user_id", "role", "email", "username", "name"):
             session.pop(key, None)
 
-        email = request.form.get("email", "").strip().lower()
+        identifier = (request.form.get("identifier") or request.form.get("email") or "").strip().lower()
         password = request.form.get("password", "")
+        rate_key = f"{request.remote_addr or 'local'}:{identifier}"
 
-        user = db.query_one("SELECT * FROM users WHERE LOWER(email) = %s", (email,))
+        if not _check_rate_limit("login", rate_key, max_attempts=15, window_seconds=300, record=False):
+            flash("Too many failed login attempts. Please wait a few minutes and try again.", "error")
+            return render_template("login.html", last_identifier=identifier), 429
+
+        if not identifier or not password:
+            flash("Please enter your email address or username and password.", "error")
+            return render_template("login.html", last_identifier=identifier)
+
+        user = db.query_one(
+            "SELECT * FROM users WHERE LOWER(email) = %s OR LOWER(username) = %s",
+            (identifier, identifier)
+        )
         if not user or not check_password_hash(user["password_hash"], password):
-            flash("Invalid email or password. Please verify your credentials.", "error")
-            return render_template("login.html")
+            _check_rate_limit("login", rate_key, max_attempts=15, window_seconds=300, record=True)
+            flash("Invalid email/username or password. Please verify your credentials.", "error")
+            return render_template("login.html", last_identifier=identifier)
 
+        _clear_rate_limit("login", rate_key)
         user_role = (user.get("role") or "").strip().lower()
 
         if user_role == "student":
-            # Approval Check (Section 3)
+            # Step 1 & 2 Separation: Rejected check -> Email Verification check -> Admin Approval check
+            if user.get("status") == "rejected":
+                reason = (user.get("rejection_reason") or "").strip()
+                if reason:
+                    flash(f"Your registration request was rejected by the Admin. Reason: {reason}", "error")
+                else:
+                    flash("Your registration request was rejected by the Admin. Please contact the college project administrator for further information.", "error")
+                return render_template("login.html", rejected_email=user["email"], last_identifier=identifier)
+
+            if not user.get("email_verified"):
+                session["pending_verify_email"] = user["email"]
+                flash("Your email address is not verified yet. Please complete OTP verification before signing in.", "warning")
+                return redirect(url_for("verify_otp", email=user["email"]))
+
             if user.get("status") == "pending":
-                flash("Your account is awaiting Admin approval. You will be able to log in after your account is approved.", "warning")
-                return render_template("login.html", pending_email=email)
-            elif user.get("status") == "rejected":
-                flash("Your registration request was rejected by the Admin. Please contact the college project administrator for further information.", "error")
-                return render_template("login.html", rejected_email=email)
+                flash("Your email is verified, and your account is awaiting Admin approval. You will be able to log in after your account is approved.", "warning")
+                return render_template("login.html", pending_email=user["email"], last_identifier=identifier)
             elif user.get("status") != "approved":
                 flash("Your student account is not active. Please contact the administrator.", "error")
-                return render_template("login.html")
+                return render_template("login.html", last_identifier=identifier)
 
             session.clear()
             session["user_id"] = user["id"]
             session["role"] = "student"
             session["email"] = user["email"]
+            session["username"] = user.get("username")
             profile = db.query_one("SELECT name FROM student_profiles WHERE user_id = %s", (user["id"],))
             session["name"] = profile["name"] if profile else user["email"]
             flash(f"Welcome back, {session['name']}!", "success")
@@ -450,12 +643,13 @@ def login():
         elif user_role == "admin":
             if user.get("status") != "approved":
                 flash("Administrator account is inactive. Please contact system support.", "error")
-                return render_template("login.html")
+                return render_template("login.html", last_identifier=identifier)
 
             session.clear()
             session["user_id"] = user["id"]
             session["role"] = "admin"
             session["email"] = user["email"]
+            session["username"] = user.get("username")
             session["name"] = "Administrator"
             flash("Logged in successfully to Admin Dashboard.", "success")
             return redirect(url_for("admin_dashboard"))
@@ -464,7 +658,7 @@ def login():
             # Never default missing or unknown roles to Admin
             session.clear()
             flash("Invalid account role configuration. Please contact the system administrator.", "error")
-            return render_template("login.html")
+            return render_template("login.html", last_identifier=identifier)
 
     return render_template("login.html")
 
@@ -483,18 +677,25 @@ def admin_login():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "")
+        rate_key = f"{request.remote_addr or 'local'}:{email}"
+
+        if not _check_rate_limit("admin_login", rate_key, max_attempts=15, window_seconds=300, record=False):
+            flash("Too many failed administrator login attempts. Please wait a few minutes and try again.", "error")
+            return render_template("admin/login.html"), 429
 
         if not email or not password:
             flash("Please enter both administrator email and password.", "error")
             return render_template("admin/login.html")
 
-        user = db.query_one("SELECT * FROM users WHERE LOWER(email) = %s", (email,))
+        user = db.query_one("SELECT * FROM users WHERE LOWER(email) = %s OR LOWER(username) = %s", (email, email))
         if not user or not check_password_hash(user["password_hash"], password):
+            _check_rate_limit("admin_login", rate_key, max_attempts=15, window_seconds=300, record=True)
             flash("Invalid administrator credentials. Please verify your email and password.", "error")
             return render_template("admin/login.html")
 
         user_role = (user.get("role") or "").strip().lower()
         if user_role != "admin":
+            _check_rate_limit("admin_login", rate_key, max_attempts=15, window_seconds=300, record=True)
             flash("Access denied: This portal is restricted to authorized administrators.", "error")
             return render_template("admin/login.html")
 
@@ -502,16 +703,69 @@ def admin_login():
             flash("Administrator account is inactive. Please contact system support.", "error")
             return render_template("admin/login.html")
 
+        _clear_rate_limit("admin_login", rate_key)
         # Establish authenticated admin session
         session.clear()
         session["user_id"] = user["id"]
         session["role"] = "admin"
         session["email"] = user["email"]
+        session["username"] = user.get("username")
         session["name"] = "Administrator"
         flash("Logged in successfully to Administrator Portal.", "success")
         return redirect(url_for("admin_dashboard"))
 
     return render_template("admin/login.html")
+
+def _build_verify_otp_context(email: str):
+    """Build safe template context for the OTP verification screen without exposing OTP hashes or secrets."""
+    email_clean = (email or "").strip().lower()
+    smtp_ok, smtp_err = is_smtp_configured()
+    ctx = {
+        "email_value": email_clean,
+        "account_found": False,
+        "email_verified": False,
+        "account_status": None,
+        "expiry_seconds_left": 0,
+        "cooldown_seconds_left": 0,
+        "attempts_used": 0,
+        "max_attempts": Config.OTP_MAX_ATTEMPTS,
+        "smtp_configured": smtp_ok,
+        "smtp_error": smtp_err,
+    }
+    if not email_clean:
+        return ctx
+
+    user = db.query_one(
+        """SELECT id, email, status, email_verified, otp_hash, otp_expiry, otp_attempt_count, otp_last_sent_at
+           FROM users WHERE LOWER(email) = %s AND role = 'student'""",
+        (email_clean,)
+    )
+    if not user:
+        return ctx
+
+    now = _utcnow()
+    expiry_left = 0
+    exp_dt = _parse_db_dt(user.get("otp_expiry"))
+    if exp_dt and user.get("otp_hash") and exp_dt > now:
+        expiry_left = int((exp_dt - now).total_seconds())
+
+    cooldown_left = 0
+    last_sent_dt = _parse_db_dt(user.get("otp_last_sent_at"))
+    if last_sent_dt:
+        elapsed = (now - last_sent_dt).total_seconds()
+        if elapsed < Config.OTP_RESEND_COOLDOWN_SECONDS:
+            cooldown_left = int(Config.OTP_RESEND_COOLDOWN_SECONDS - elapsed) + 1
+
+    ctx.update({
+        "email_value": user["email"],
+        "account_found": True,
+        "email_verified": bool(user.get("email_verified")),
+        "account_status": user.get("status"),
+        "expiry_seconds_left": max(0, expiry_left),
+        "cooldown_seconds_left": max(0, cooldown_left),
+        "attempts_used": int(user.get("otp_attempt_count") or 0),
+    })
+    return ctx
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -521,55 +775,387 @@ def register():
     if request.method == "POST":
         name = request.form.get("name", "").strip()
         email = request.form.get("email", "").strip().lower()
+        username = request.form.get("username", "").strip().lower()
         register_number = request.form.get("register_number", "").strip().upper()
         password = request.form.get("password", "")
+        confirm_password = request.form.get("confirm_password", "")
         department = request.form.get("department", "").strip()
         semester = safe_int(request.form.get("semester"), default=1, min_val=1, max_val=8)
         section = request.form.get("section", "").strip()
         bio = request.form.get("bio", "").strip()
 
-        # Validate all required fields
-        if not name or not email or not register_number or not password or not department:
-            flash("Please fill in all required fields marked with an asterisk (*), including College Register Number.", "error")
-            return render_template("register.html")
+        form_data = {
+            "name": name,
+            "email": email,
+            "username": username,
+            "register_number": register_number,
+            "department": department,
+            "semester": semester,
+            "section": section,
+            "bio": bio,
+        }
 
-        if len(password) < 6:
-            flash("Password must be at least 6 characters long.", "error")
-            return render_template("register.html")
+        rate_key = f"{request.remote_addr or 'local'}:register"
+        if not _check_rate_limit("register", rate_key, max_attempts=20, window_seconds=300, record=True):
+            flash("Too many registration attempts. Please wait a few minutes and try again.", "error")
+            return render_template("register.html", form_data=form_data), 429
+
+        # Validate all required fields
+        if not name or not email or not username or not register_number or not password or not confirm_password or not department:
+            flash("Please fill in all required fields marked with an asterisk (*), including Username and Confirm Password.", "error")
+            return render_template("register.html", form_data=form_data)
+
+        if not is_valid_email(email):
+            flash("Please enter a valid email address.", "error")
+            return render_template("register.html", form_data=form_data)
+
+        if not is_valid_username(username):
+            flash("Username must be 3–30 characters, contain at least one letter, and use only letters, digits, '_', '-', or '.'.", "error")
+            return render_template("register.html", form_data=form_data)
+
+        if len(register_number) < 3:
+            flash("Please enter a valid College Register Number.", "error")
+            return render_template("register.html", form_data=form_data)
+
+        if password != confirm_password:
+            flash("Password and Confirm Password do not match.", "error")
+            return render_template("register.html", form_data=form_data)
+
+        pw_ok, pw_error = validate_password_strength(password)
+        if not pw_ok:
+            flash(pw_error, "error")
+            return render_template("register.html", form_data=form_data)
 
         # Prevent duplicate email
         existing_email = db.query_one("SELECT id FROM users WHERE LOWER(email) = %s", (email,))
         if existing_email:
-            flash("An account request with this email address already exists. Please sign in or check your registration status.", "error")
-            return render_template("register.html")
+            flash("An account or pending request with this email address already exists. Please sign in, verify your email, or check your registration status.", "error")
+            return render_template("register.html", form_data=form_data)
+
+        # Prevent duplicate username
+        existing_username = db.query_one("SELECT id FROM users WHERE LOWER(username) = %s", (username,))
+        if existing_username:
+            flash("That username is already taken. Please choose a different username.", "error")
+            return render_template("register.html", form_data=form_data)
 
         # Prevent duplicate register number
         existing_reg = db.query_one("SELECT id FROM users WHERE UPPER(register_number) = %s", (register_number,))
         if existing_reg:
             flash(f"A registration request or account with College Register Number '{register_number}' already exists.", "error")
-            return render_template("register.html")
+            return render_template("register.html", form_data=form_data)
 
         pw_hash = generate_password_hash(password)
+        otp = f"{secrets.randbelow(1000000):06d}"
+        otp_hash = generate_password_hash(otp)
+        now = _utcnow()
+        otp_expiry_str = (now + timedelta(seconds=Config.OTP_EXPIRY_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+        otp_sent_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
         try:
-            # Create user in 'pending' status awaiting manual admin verification
-            user_id = db.execute(
-                "INSERT INTO users (email, register_number, password_hash, role, status) VALUES (%s, %s, %s, 'student', 'pending')",
-                (email, register_number, pw_hash)
-            )
-            # Create associated profile
-            db.execute(
-                """INSERT INTO student_profiles (user_id, name, department, semester, section, bio)
-                   VALUES (%s, %s, %s, %s, %s, %s)""",
-                (user_id, name, department, semester, section, bio)
-            )
-            flash("Your registration request has been submitted successfully. Please wait for Admin approval.", "success")
-            return redirect(url_for("login"))
+            with db.transaction() as tx:
+                # Create user in 'pending' status with Student role locked on the backend and email_verified=0
+                user_id = tx.execute(
+                    """INSERT INTO users
+                       (email, username, register_number, password_hash, role, status, email_verified,
+                        otp_hash, otp_expiry, otp_attempt_count, otp_last_sent_at)
+                       VALUES (%s, %s, %s, %s, 'student', 'pending', 0, %s, %s, 0, NULL)""",
+                    (email, username, register_number, pw_hash, otp_hash, otp_expiry_str)
+                )
+                # Create associated profile
+                tx.execute(
+                    """INSERT INTO student_profiles (user_id, name, department, semester, section, bio)
+                       VALUES (%s, %s, %s, %s, %s, %s)""",
+                    (user_id, name, department, semester, section, bio)
+                )
         except Exception as e:
-            flash("An error occurred during account registration. Please try again.", "error")
-            print(f"Registration error: {e}")
+            logger.exception("Registration database transaction failed (%s)", type(e).__name__)
+            flash("An error occurred while saving your registration request. Please verify your details and try again.", "error")
+            return render_template("register.html", form_data=form_data)
 
-    return render_template("register.html")
+        session["pending_verify_email"] = email
+        sent_ok, smtp_err = send_otp_email(email, otp)
+        if sent_ok:
+            db.execute("UPDATE users SET otp_last_sent_at = %s WHERE id = %s", (otp_sent_str, user_id))
+            flash("Registration details saved! A 6-digit verification OTP has been sent to your email address. Please verify within 5 minutes.", "success")
+        else:
+            # Do not claim OTP was sent and invalidate unused OTP hash until resend succeeds
+            db.execute(
+                "UPDATE users SET otp_hash = NULL, otp_expiry = NULL, otp_last_sent_at = NULL WHERE id = %s",
+                (user_id,)
+            )
+            flash(
+                f"Your registration request was saved, but the OTP email could not be sent ({smtp_err}). "
+                "Your email is not verified yet. Once email settings are configured, click Resend OTP below.",
+                "error"
+            )
+        return redirect(url_for("verify_otp", email=email))
+
+    return render_template("register.html", form_data={})
+
+@app.route("/verify-otp", methods=["GET", "POST"])
+def verify_otp():
+    if "user_id" in session:
+        return redirect(url_for("index"))
+
+    if request.method == "POST":
+        email = (request.form.get("email") or session.get("pending_verify_email") or "").strip().lower()
+        otp_input = request.form.get("otp", "").strip()
+        session["pending_verify_email"] = email
+
+        if not _check_rate_limit("otp_verify_ip", request.remote_addr or "local", max_attempts=30, window_seconds=300, record=True):
+            flash("Too many verification attempts. Please wait a few minutes and try again.", "error")
+            return render_template("verify_otp.html", **_build_verify_otp_context(email)), 429
+
+        if not email or not is_valid_email(email):
+            flash("Please provide your registered email address.", "error")
+            return render_template("verify_otp.html", **_build_verify_otp_context(email))
+
+        if not re.fullmatch(r"\d{6}", otp_input):
+            flash("Please enter a valid 6-digit numeric OTP.", "error")
+            return render_template("verify_otp.html", **_build_verify_otp_context(email))
+
+        user = db.query_one("SELECT * FROM users WHERE LOWER(email) = %s AND role = 'student'", (email,))
+        if not user:
+            flash("No pending student registration found for that email address.", "error")
+            return render_template("verify_otp.html", **_build_verify_otp_context(email))
+
+        if user.get("email_verified"):
+            flash("Your email address is already verified.", "info")
+            return redirect(url_for("check_registration_status", email=user["email"]))
+
+        if user.get("status") == "rejected":
+            flash("This registration request has been rejected by the administrator.", "error")
+            return redirect(url_for("check_registration_status", email=user["email"]))
+
+        attempts = int(user.get("otp_attempt_count") or 0)
+        if attempts >= Config.OTP_MAX_ATTEMPTS:
+            flash("Maximum incorrect OTP attempts reached. Please click Resend OTP to receive a new verification code.", "error")
+            return render_template("verify_otp.html", **_build_verify_otp_context(email))
+
+        otp_hash = user.get("otp_hash")
+        exp_dt = _parse_db_dt(user.get("otp_expiry"))
+        if not otp_hash or not exp_dt:
+            flash("No active OTP found. Please click Resend OTP to generate and send a fresh code.", "error")
+            return render_template("verify_otp.html", **_build_verify_otp_context(email))
+
+        if _utcnow() > exp_dt:
+            db.execute("UPDATE users SET otp_hash = NULL, otp_expiry = NULL WHERE id = %s", (user["id"],))
+            flash("This OTP has expired (valid for 5 minutes). Please click Resend OTP to receive a new code.", "error")
+            return render_template("verify_otp.html", **_build_verify_otp_context(email))
+
+        if not check_password_hash(otp_hash, otp_input):
+            new_attempts = attempts + 1
+            db.execute("UPDATE users SET otp_attempt_count = %s WHERE id = %s", (new_attempts, user["id"]))
+            remaining = max(0, Config.OTP_MAX_ATTEMPTS - new_attempts)
+            if remaining == 0:
+                db.execute("UPDATE users SET otp_hash = NULL, otp_expiry = NULL WHERE id = %s", (user["id"],))
+                flash("Incorrect OTP. Maximum attempts reached—this code has been invalidated. Please click Resend OTP.", "error")
+            else:
+                flash(f"Incorrect OTP. You have {remaining} attempt(s) remaining.", "error")
+            return render_template("verify_otp.html", **_build_verify_otp_context(email))
+
+        # Valid OTP: mark email_verified=1 ONLY while keeping status='pending' for manual Admin approval
+        with db.transaction() as tx:
+            tx.execute(
+                """UPDATE users
+                   SET email_verified = 1,
+                       otp_hash = NULL,
+                       otp_expiry = NULL,
+                       otp_attempt_count = 0,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = %s AND email_verified = 0""",
+                (user["id"],)
+            )
+
+        session.pop("pending_verify_email", None)
+        flash("Email verified successfully! Your registration is now awaiting Admin approval.", "success")
+        return redirect(url_for("check_registration_status", email=user["email"]))
+
+    email = (request.args.get("email") or session.get("pending_verify_email") or "").strip().lower()
+    if email:
+        session["pending_verify_email"] = email
+    return render_template("verify_otp.html", **_build_verify_otp_context(email))
+
+@app.route("/verify-otp/resend", methods=["POST"])
+def resend_otp():
+    if "user_id" in session:
+        return redirect(url_for("index"))
+
+    email = (request.form.get("email") or session.get("pending_verify_email") or "").strip().lower()
+    if not email or not is_valid_email(email):
+        flash("Please enter your registered email address before requesting a new OTP.", "error")
+        return redirect(url_for("verify_otp"))
+
+    session["pending_verify_email"] = email
+    user = db.query_one("SELECT * FROM users WHERE LOWER(email) = %s AND role = 'student'", (email,))
+    if not user:
+        flash("No pending student registration found for that email address.", "error")
+        return redirect(url_for("verify_otp", email=email))
+
+    if user.get("email_verified"):
+        flash("This email address is already verified. Please check your registration status or sign in.", "info")
+        return redirect(url_for("check_registration_status", email=user["email"]))
+
+    if user.get("status") == "rejected":
+        flash("This registration request was rejected and cannot request a new OTP.", "error")
+        return redirect(url_for("check_registration_status", email=user["email"]))
+
+    now = _utcnow()
+    last_sent_dt = _parse_db_dt(user.get("otp_last_sent_at"))
+    if last_sent_dt:
+        elapsed = (now - last_sent_dt).total_seconds()
+        if elapsed < Config.OTP_RESEND_COOLDOWN_SECONDS:
+            wait_sec = int(Config.OTP_RESEND_COOLDOWN_SECONDS - elapsed) + 1
+            flash(f"Please wait {wait_sec} seconds before requesting another OTP.", "warning")
+            return redirect(url_for("verify_otp", email=email))
+
+    rate_key = f"{request.remote_addr or 'local'}:{email}"
+    if not _check_rate_limit("otp_resend", rate_key, max_attempts=5, window_seconds=900, record=False):
+        flash("Too many OTP resend requests. Please wait 15 minutes before trying again.", "error")
+        return redirect(url_for("verify_otp", email=email))
+
+    otp = f"{secrets.randbelow(1000000):06d}"
+    otp_hash = generate_password_hash(otp)
+    otp_expiry_str = (now + timedelta(seconds=Config.OTP_EXPIRY_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+    otp_sent_str = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    # Overwrite previous OTP immediately so previous code cannot be reused
+    db.execute(
+        """UPDATE users
+           SET otp_hash = %s,
+               otp_expiry = %s,
+               otp_attempt_count = 0
+           WHERE id = %s""",
+        (otp_hash, otp_expiry_str, user["id"])
+    )
+
+    sent_ok, smtp_err = send_otp_email(email, otp)
+    if sent_ok:
+        _check_rate_limit("otp_resend", rate_key, max_attempts=5, window_seconds=900, record=True)
+        db.execute("UPDATE users SET otp_last_sent_at = %s WHERE id = %s", (otp_sent_str, user["id"]))
+        flash("A new 6-digit verification OTP has been sent to your email. Previous OTPs are now invalid.", "success")
+    else:
+        db.execute(
+            "UPDATE users SET otp_hash = NULL, otp_expiry = NULL, otp_last_sent_at = NULL WHERE id = %s",
+            (user["id"],)
+        )
+        flash(
+            f"Unable to send verification email ({smtp_err}). Your email remains unverified; please try again once SMTP delivery is working.",
+            "error"
+        )
+
+    return redirect(url_for("verify_otp", email=email))
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    if "user_id" in session:
+        return redirect(url_for("index"))
+
+    smtp_ok, smtp_err = is_smtp_configured()
+
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        if not is_valid_email(email):
+            flash("Please enter a valid email address.", "error")
+            return render_template("forgot_password.html", smtp_configured=smtp_ok, smtp_error=smtp_err)
+
+        rate_key = f"{request.remote_addr or 'local'}:{email}"
+        if not _check_rate_limit("forgot_password", rate_key, max_attempts=5, window_seconds=900, record=True):
+            flash("Too many password reset requests. Please wait 15 minutes before trying again.", "error")
+            return render_template("forgot_password.html", smtp_configured=smtp_ok, smtp_error=smtp_err), 429
+
+        if not smtp_ok:
+            flash(f"Password reset email delivery is unavailable ({smtp_err}). Please contact the administrator.", "error")
+            return render_template("forgot_password.html", smtp_configured=smtp_ok, smtp_error=smtp_err)
+
+        # Always avoid revealing whether an email belongs to an existing account
+        generic_msg = "If an account with that email address exists, a password reset link has been sent. Please check your inbox."
+        user = db.query_one("SELECT id, email, role, status, email_verified FROM users WHERE LOWER(email) = %s", (email,))
+        if user and (user.get("email_verified") or (user.get("role") or "").lower() == "admin") and user.get("status") != "rejected":
+            raw_token = secrets.token_urlsafe(32)
+            token_hash = _hash_reset_token(raw_token)
+            expiry_str = (_utcnow() + timedelta(seconds=Config.PASSWORD_RESET_EXPIRY_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+            db.execute(
+                "UPDATE users SET password_reset_token_hash = %s, password_reset_expiry = %s WHERE id = %s",
+                (token_hash, expiry_str, user["id"])
+            )
+            reset_url = url_for("reset_password", token=raw_token, _external=True)
+            sent_ok, send_err = send_password_reset_email(
+                user["email"],
+                reset_url,
+                expiry_minutes=max(1, Config.PASSWORD_RESET_EXPIRY_SECONDS // 60)
+            )
+            if not sent_ok:
+                db.execute(
+                    "UPDATE users SET password_reset_token_hash = NULL, password_reset_expiry = NULL WHERE id = %s",
+                    (user["id"],)
+                )
+                flash(f"Could not deliver password reset email ({send_err}). Please try again later.", "error")
+                return render_template("forgot_password.html", smtp_configured=smtp_ok, smtp_error=smtp_err)
+
+        flash(generic_msg, "success")
+        return redirect(url_for("login"))
+
+    return render_template("forgot_password.html", smtp_configured=smtp_ok, smtp_error=smtp_err)
+
+@app.route("/reset-password/<token>", methods=["GET", "POST"])
+def reset_password(token):
+    if "user_id" in session:
+        return redirect(url_for("index"))
+
+    token_hash = _hash_reset_token(token)
+    user = db.query_one(
+        """SELECT u.id, u.email, u.role, u.password_reset_expiry, sp.name
+           FROM users u
+           LEFT JOIN student_profiles sp ON u.id = sp.user_id
+           WHERE u.password_reset_token_hash = %s""",
+        (token_hash,)
+    )
+    exp_dt = _parse_db_dt(user.get("password_reset_expiry")) if user else None
+    if not user or not exp_dt or _utcnow() > exp_dt:
+        if user:
+            db.execute(
+                "UPDATE users SET password_reset_token_hash = NULL, password_reset_expiry = NULL WHERE id = %s",
+                (user["id"],)
+            )
+        flash("This password reset link is invalid or has expired. Please request a new reset link.", "error")
+        return redirect(url_for("forgot_password"))
+
+    if request.method == "POST":
+        password = request.form.get("password", "")
+        confirm_password = request.form.get("confirm_password", "")
+
+        if not password or not confirm_password:
+            flash("Please enter and confirm your new password.", "error")
+            return render_template("reset_password.html", token=token)
+
+        if password != confirm_password:
+            flash("Password and Confirm Password do not match.", "error")
+            return render_template("reset_password.html", token=token)
+
+        pw_ok, pw_error = validate_password_strength(password)
+        if not pw_ok:
+            flash(pw_error, "error")
+            return render_template("reset_password.html", token=token)
+
+        new_hash = generate_password_hash(password)
+        with db.transaction() as tx:
+            tx.execute(
+                """UPDATE users
+                   SET password_hash = %s,
+                       password_reset_token_hash = NULL,
+                       password_reset_expiry = NULL,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = %s AND password_reset_token_hash = %s""",
+                (new_hash, user["id"], token_hash)
+            )
+
+        recipient_name = user.get("name") or ("Administrator" if (user.get("role") or "").lower() == "admin" else "Student")
+        send_password_changed_email(user["email"], recipient_name)
+        flash("Your password has been updated successfully. You can now sign in with your new password.", "success")
+        return redirect(url_for("login"))
+
+    return render_template("reset_password.html", token=token)
 
 @app.route("/check-status", methods=["GET", "POST"])
 def check_registration_status():
@@ -590,25 +1176,48 @@ def check_registration_status():
 
     if email_query:
         searched = True
-        user = db.query_one(
-            """SELECT u.id, u.email, u.register_number, u.status, u.created_at, u.updated_at, sp.name, sp.department
-               FROM users u
-               LEFT JOIN student_profiles sp ON u.id = sp.user_id
-               WHERE LOWER(u.email) = %s AND u.role = 'student'""",
-            (email_query,)
-        )
-        if user:
-            status_info = {
-                "email": user["email"],
-                "register_number": user.get("register_number"),
-                "name": user["name"] or user["email"],
-                "department": user["department"] or "Student",
-                "status": user["status"],
-                "submitted_at": user["created_at"],
-                "updated_at": user.get("updated_at")
-            }
-        else:
-            flash("No registration request found for this email address. Please ensure you entered the exact student email or request an account.", "info")
+        rate_key = f"{request.remote_addr or 'local'}:check_status"
+        if not _check_rate_limit("check_status", rate_key, max_attempts=30, window_seconds=300, record=True):
+            flash("Too many status check requests. Please wait a few minutes and try again.", "error")
+            return render_template(
+                "check_status.html",
+                searched=False,
+                status_info=None,
+                email_query=""
+            ), 429
+
+        if len(email_query) > 255 or not (is_valid_email(email_query) or is_valid_username(email_query)):
+            flash("Please enter a valid registered email address or username.", "warning")
+            return render_template(
+                "check_status.html",
+                searched=False,
+                status_info=None,
+                email_query=email_query
+            )
+
+        try:
+            # Return ONLY minimum status information needed; do not expose personal details
+            # such as student name, register number, department, or account username.
+            user = db.query_one(
+                """SELECT status, email_verified, rejection_reason, created_at, updated_at
+                   FROM users
+                   WHERE (LOWER(email) = %s OR LOWER(username) = %s) AND role = 'student'""",
+                (email_query, email_query)
+            )
+            if user:
+                status_info = {
+                    "lookup_email": email_query if is_valid_email(email_query) else "",
+                    "status": user["status"],
+                    "email_verified": bool(user.get("email_verified")),
+                    "rejection_reason": user.get("rejection_reason") if user.get("status") == "rejected" else None,
+                    "submitted_at": user["created_at"],
+                    "updated_at": user.get("updated_at"),
+                }
+            else:
+                flash("If a registration request matches the details provided, its status is displayed. Please double-check your email address or submit a new request.", "info")
+        except Exception as e:
+            logger.exception("Error during registration status lookup (%s)", type(e).__name__)
+            flash("Unable to check registration status right now. Please try again later.", "error")
 
     return render_template(
         "check_status.html",
@@ -770,34 +1379,33 @@ def create_project():
             return redirect(url_for("find_teammates", project_id=existing_dup["id"]))
 
         try:
-            # 1. Insert Project record
-            project_id = db.execute(
-                """INSERT INTO projects (owner_id, title, description, domain, max_members, status)
-                   VALUES (%s, %s, %s, %s, %s, 'open')""",
-                (user_id, title, description, domain, max_members)
-            )
-
-            # 2. Add owner as member (creator counts as 1 team member)
-            db.execute(
-                "INSERT INTO team_members (project_id, student_id, role) VALUES (%s, %s, 'owner')",
-                (project_id, user_id)
-            )
-
-            # 3. Insert required skills as normalized individual records
             skills_list = parse_and_normalize_skills(required_skills_input)
-            for sk in skills_list:
-                try:
-                    db.execute(
+            with db.transaction() as tx:
+                # 1. Insert Project record
+                project_id = tx.execute(
+                    """INSERT INTO projects (owner_id, title, description, domain, max_members, status)
+                       VALUES (%s, %s, %s, %s, %s, 'open')""",
+                    (user_id, title, description, domain, max_members)
+                )
+
+                # 2. Add owner as member (creator counts as 1 team member)
+                tx.execute(
+                    "INSERT INTO team_members (project_id, student_id, role) VALUES (%s, %s, 'owner')",
+                    (project_id, user_id)
+                )
+
+                # 3. Insert required skills as normalized individual records
+                for sk in skills_list:
+                    tx.execute(
                         "INSERT INTO project_required_skills (project_id, skill_name) VALUES (%s, %s)",
                         (project_id, sk)
                     )
-                except Exception:
-                    pass
 
             flash(f"Project '{title}' created successfully! You are now the project owner.", "success")
             return redirect(url_for("find_teammates", project_id=project_id))
         except Exception as e:
-            flash(f"Failed to create project: {e}", "error")
+            logger.exception("Project creation transaction failed (%s)", type(e).__name__)
+            flash("Failed to create project. No partial changes were saved. Please try again.", "error")
 
     # Prefill from Originality Checker if passed
     prefill_title = request.args.get("title", "")
@@ -828,31 +1436,94 @@ def edit_project(project_id):
         title = request.form.get("title", "").strip()
         description = request.form.get("description", "").strip()
         domain = request.form.get("domain", "").strip()
-        max_members = safe_int(request.form.get("max_members"), default=4, min_val=2, max_val=10)
-        status = request.form.get("status", "open")
+        status = request.form.get("status", "").strip().lower()
         required_skills_input = request.form.get("required_skills", "")
+
+        req_skills_current = db.query_all("SELECT skill_name FROM project_required_skills WHERE project_id = %s", (project_id,))
+        req_skills_str_current = ", ".join(s["skill_name"] for s in req_skills_current)
+
+        raw_max_members = request.form.get("max_members", "").strip()
+        try:
+            max_members = int(raw_max_members) if raw_max_members != "" else 4
+        except (ValueError, TypeError):
+            flash("Max team size must be a valid whole number between 2 and 10.", "error")
+            return render_template(
+                "student/project_edit.html",
+                project=project,
+                req_skills_str=req_skills_str_current
+            ), 400
+
+        if max_members < 2 or max_members > 10:
+            flash("Max team size must be between 2 and 10 members.", "error")
+            return render_template(
+                "student/project_edit.html",
+                project=project,
+                req_skills_str=req_skills_str_current
+            ), 400
+
+        if status not in ("open", "closed"):
+            flash("Invalid project status. Allowed values are 'open' or 'closed'.", "error")
+            return render_template(
+                "student/project_edit.html",
+                project=project,
+                req_skills_str=req_skills_str_current
+            ), 400
 
         if len(title) < 3 or len(description) < 10:
             flash("Please provide valid title and description lengths.", "error")
         else:
-            db.execute(
-                """UPDATE projects
-                   SET title = %s, description = %s, domain = %s, max_members = %s, status = %s
-                   WHERE id = %s""",
-                (title, description, domain, max_members, status, project_id)
+            member_count_row = db.query_one(
+                "SELECT COUNT(*) as count FROM team_members WHERE project_id = %s",
+                (project_id,)
             )
+            current_members = member_count_row["count"] if member_count_row else 0
+            if max_members < current_members:
+                flash(f"Max team size cannot be smaller than the current number of members ({current_members}).", "error")
+                return render_template(
+                    "student/project_edit.html",
+                    project=project,
+                    req_skills_str=req_skills_str_current
+                ), 400
 
-            # Update required skills: clear and re-insert normalized
-            db.execute("DELETE FROM project_required_skills WHERE project_id = %s", (project_id,))
-            new_skills = parse_and_normalize_skills(required_skills_input)
-            for sk in new_skills:
-                try:
-                    db.execute(
-                        "INSERT INTO project_required_skills (project_id, skill_name) VALUES (%s, %s)",
-                        (project_id, sk)
+            try:
+                new_skills = parse_and_normalize_skills(required_skills_input)
+                with db.transaction() as tx:
+                    tx.execute(
+                        """UPDATE projects
+                           SET title = %s, description = %s, domain = %s, max_members = %s, status = %s
+                           WHERE id = %s""",
+                        (title, description, domain, max_members, status, project_id)
                     )
-                except Exception:
-                    pass
+
+                    # Update required skills atomically: clear and re-insert normalized
+                    tx.execute("DELETE FROM project_required_skills WHERE project_id = %s", (project_id,))
+                    for sk in new_skills:
+                        tx.execute(
+                            "INSERT INTO project_required_skills (project_id, skill_name) VALUES (%s, %s)",
+                            (project_id, sk)
+                        )
+            except Exception as e:
+                logger.exception("Project edit transaction failed (%s)", type(e).__name__)
+                flash("Failed to save project changes. Please try again.", "error")
+                return render_template(
+                    "student/project_edit.html",
+                    project=project,
+                    req_skills_str=req_skills_str_current
+                )
+
+            if status != project["status"]:
+                members = db.query_all(
+                    "SELECT student_id FROM team_members WHERE project_id = %s AND student_id != %s",
+                    (project_id, user_id)
+                )
+                status_msg = f"The status of project '{title}' was updated from '{project['status']}' to '{status}'."
+                for m in members:
+                    create_notification(m["student_id"], status_msg)
+                    _send_verified_email_notification(
+                        m["student_id"],
+                        f"Project Status Updated: {title}",
+                        status_msg
+                    )
 
             flash("Project settings and required skills updated successfully.", "success")
             return redirect(url_for("find_teammates", project_id=project_id))
@@ -900,7 +1571,7 @@ def explore_projects():
 
     # Student's skills for calculating matching accuracy against projects
     my_skills_rows = db.query_all("SELECT skill_name FROM student_skills WHERE user_id = %s", (user_id,))
-    my_skills_set = {s["skill_name"].lower() for s in my_skills_rows}
+    my_skills_list = [s["skill_name"] for s in my_skills_rows]
 
     # Attach required skills, members list, capacity, application status, and matching accuracy
     for p in projects:
@@ -932,32 +1603,12 @@ def explore_projects():
         p["application_status"] = app_row["status"] if app_row else None
         p["has_pending_application"] = (p["application_status"] == "pending")
 
-        # Matching accuracy calculation:
-        # Matching Accuracy = (Number of distinct required skills matched / Total number of distinct required skills) * 100
-        total_req = len(req_skills)
-        if total_req > 0:
-            matched = [s for s in req_skills if s.lower() in my_skills_set]
-            missing = [s for s in req_skills if s.lower() not in my_skills_set]
-            match_pct = int(round((len(matched) / total_req) * 100))
-
-            if match_pct >= 80:
-                rating = "Excellent Match"
-            elif match_pct >= 60:
-                rating = "Good Match"
-            elif match_pct >= 40:
-                rating = "Partial Match"
-            else:
-                rating = "Low Match"
-
-            p["matching_percentage"] = match_pct
-            p["match_rating"] = rating
-            p["matched_skills"] = matched
-            p["missing_skills"] = missing
-        else:
-            p["matching_percentage"] = None
-            p["match_rating"] = "N/A"
-            p["matched_skills"] = []
-            p["missing_skills"] = []
+        # Matching accuracy calculation (normalized, deduplicated, alias-aware, div-by-zero safe)
+        match_result = calculate_skill_match(req_skills, my_skills_list)
+        p["matching_percentage"] = match_result["match_percentage"]
+        p["match_rating"] = match_result["match_rating"]
+        p["matched_skills"] = match_result["matched_skills"]
+        p["missing_skills"] = match_result["missing_skills"]
 
     # Sort projects by matching percentage from highest to lowest (Personalized Project Recommendations)
     projects.sort(key=lambda p: (-(p["matching_percentage"] or 0), p["title"]))
@@ -1018,26 +1669,11 @@ def view_project_details(project_id):
         "SELECT skill_name FROM student_skills WHERE user_id = %s ORDER BY skill_name ASC",
         (user_id,)
     )
-    my_skills_set = {s["skill_name"].lower() for s in my_skills_rows}
-
-    total_req = len(required_skills)
-    if total_req > 0:
-        matched_skills = [s for s in required_skills if s.lower() in my_skills_set]
-        missing_skills = [s for s in required_skills if s.lower() not in my_skills_set]
-        match_pct = int(round((len(matched_skills) / total_req) * 100))
-        if match_pct >= 80:
-            match_rating = "Excellent Match"
-        elif match_pct >= 60:
-            match_rating = "Good Match"
-        elif match_pct >= 40:
-            match_rating = "Partial Match"
-        else:
-            match_rating = "Low Match"
-    else:
-        matched_skills = []
-        missing_skills = []
-        match_pct = None
-        match_rating = "N/A"
+    match_result = calculate_skill_match(required_skills, [s["skill_name"] for s in my_skills_rows])
+    matched_skills = match_result["matched_skills"]
+    missing_skills = match_result["missing_skills"]
+    match_pct = match_result["match_percentage"]
+    match_rating = match_result["match_rating"]
 
     is_owner = (project["owner_id"] == user_id)
     is_member = any(m["student_id"] == user_id for m in members)
@@ -1210,9 +1846,12 @@ def apply_to_project(project_id):
     )
 
     applicant_name = session.get("name", "A student")
-    create_notification(
+    app_msg = f"{applicant_name} applied to join your project '{project['title']}'."
+    create_notification(project["owner_id"], app_msg)
+    _send_verified_email_notification(
         project["owner_id"],
-        f"{applicant_name} applied to join your project '{project['title']}'."
+        f"New Project Application: {project['title']}",
+        app_msg
     )
     flash(f"Application submitted successfully for '{project['title']}'. The project owner will review it.", "success")
     return redirect(next_page)
@@ -1235,12 +1874,12 @@ def find_teammates(project_id):
     if project["owner_id"] != user_id:
         abort(403, description="Only the project owner can find teammates for this project.")
 
-    # 1. Retrieve project required skills
+    # 1. Retrieve project required skills (normalized & deduplicated for accurate Smart Match)
     req_skills_rows = db.query_all(
         "SELECT skill_name FROM project_required_skills WHERE project_id = %s",
         (project_id,)
     )
-    required_skills = [s["skill_name"] for s in req_skills_rows]
+    required_skills = parse_and_normalize_skills([s["skill_name"] for s in req_skills_rows])
     total_required = len(required_skills)
 
     # 2. Retrieve current members & check capacity
@@ -1275,12 +1914,13 @@ def find_teammates(project_id):
             (user_id,)
         )
 
-        req_set_lower = {s.lower(): s for s in required_skills}
+        seen_candidate_ids = set()
 
         for cand in candidate_users:
             cid = cand["user_id"]
-            if cid in member_ids:
-                continue  # Exclude existing team members
+            if cid in member_ids or cid in seen_candidate_ids:
+                continue  # Exclude existing team members and duplicate candidate rows
+            seen_candidate_ids.add(cid)
 
             has_pending = cid in pending_recipient_ids
 
@@ -1289,31 +1929,11 @@ def find_teammates(project_id):
                 "SELECT skill_name FROM student_skills WHERE user_id = %s",
                 (cid,)
             )
-            cand_skills_set = {s["skill_name"].lower() for s in cand_skills_rows}
-
-            # Calculate match: distinct required skills matched
-            matched_skills = []
-            missing_skills = []
-
-            for r_lower, r_original in req_set_lower.items():
-                if r_lower in cand_skills_set:
-                    matched_skills.append(r_original)
-                else:
-                    missing_skills.append(r_original)
-
-            matched_count = len(matched_skills)
-            # Dynamic Formula (Section 8)
-            match_pct = int(round((matched_count / total_required) * 100))
-
-            # Match Categories
-            if match_pct >= 80:
-                match_category = "Excellent Match"
-            elif match_pct >= 60:
-                match_category = "Good Match"
-            elif match_pct >= 40:
-                match_category = "Partial Match"
-            else:
-                match_category = "Low Match"
+            match_result = calculate_skill_match(
+                required_skills,
+                [s["skill_name"] for s in cand_skills_rows]
+            )
+            match_pct = match_result["match_percentage"] if match_result["match_percentage"] is not None else 0
 
             candidates.append({
                 "user_id": cid,
@@ -1323,9 +1943,9 @@ def find_teammates(project_id):
                 "section": cand["section"],
                 "bio": cand["bio"],
                 "match_percentage": match_pct,
-                "match_category": match_category,
-                "matched_skills": matched_skills,
-                "missing_skills": missing_skills,
+                "match_category": match_result["match_rating"],
+                "matched_skills": match_result["matched_skills"],
+                "missing_skills": match_result["missing_skills"],
                 "has_pending_invitation": has_pending
             })
 
@@ -1407,9 +2027,12 @@ def send_invitation(project_id):
 
     # Real notification (Section 12)
     owner_name = session.get("name", "Project Owner")
-    create_notification(
+    inv_msg = f"You have received an invitation from {owner_name} to join project '{project['title']}'."
+    create_notification(recipient_id, inv_msg)
+    _send_verified_email_notification(
         recipient_id,
-        f"You have received an invitation from {owner_name} to join project '{project['title']}'."
+        f"Project Team Invitation: {project['title']}",
+        inv_msg
     )
 
     flash(f"Invitation successfully sent to {recipient['name']}!", "success")
@@ -1447,53 +2070,84 @@ def respond_invitation(invitation_id):
             "UPDATE invitations SET status = 'rejected', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
             (invitation_id,)
         )
-        create_notification(
+        decline_msg = f"{student_name} declined your invitation to join '{project['title']}'."
+        create_notification(invitation["sender_id"], decline_msg)
+        _send_verified_email_notification(
             invitation["sender_id"],
-            f"{student_name} declined your invitation to join '{project['title']}'."
+            f"Invitation Declined: {project['title']}",
+            decline_msg
         )
         flash("Invitation rejected.", "info")
         return redirect(next_page)
 
-    # Acceptance Workflow (Section 9: Recheck capacity, status, membership)
-    if project["status"] != "open":
-        flash("Cannot join: This project has been closed by the owner.", "error")
-        return redirect(next_page)
-
-    member_count_row = db.query_one(
-        "SELECT COUNT(*) as count FROM team_members WHERE project_id = %s",
-        (project["id"],)
-    )
-    member_count = member_count_row["count"] if member_count_row else 0
-    if member_count >= project["max_members"]:
-        flash("Cannot join: This project team has reached maximum capacity.", "error")
-        return redirect(next_page)
-
-    existing_member = db.query_one(
-        "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
-        (project["id"], user_id)
-    )
-    if existing_member:
-        flash("You are already a member of this project.", "info")
-        return redirect(next_page)
-
-    # Atomic creation of membership & invitation status update
+    # Acceptance Workflow (Section 9: Atomic capacity, status, and duplicate membership enforcement)
+    lock_suffix = " FOR UPDATE" if db.is_mysql else ""
     try:
         with db.transaction() as tx:
-            tx.execute(
-                "INSERT INTO team_members (project_id, student_id, role) VALUES (%s, %s, 'member')",
-                (project["id"], user_id)
-            )
-            tx.execute(
-                "UPDATE invitations SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
+            locked_inv = tx.query_one(
+                f"SELECT id, project_id, sender_id, recipient_id, status FROM invitations WHERE id = %s{lock_suffix}",
                 (invitation_id,)
             )
-        create_notification(
-            invitation["sender_id"],
-            f"{student_name} accepted your invitation and joined '{project['title']}'!"
-        )
-        flash(f"Success! You have joined '{project['title']}'.", "success")
+            if not locked_inv or locked_inv["recipient_id"] != user_id:
+                abort(403, description="Unauthorized response to this invitation.")
+            if locked_inv["status"] != "pending":
+                outcome = ("info", "This invitation has already been processed.")
+            else:
+                locked_project = tx.query_one(
+                    f"SELECT id, title, status, max_members FROM projects WHERE id = %s{lock_suffix}",
+                    (locked_inv["project_id"],)
+                )
+                if not locked_project:
+                    outcome = ("error", "Project no longer exists.")
+                elif locked_project["status"] != "open":
+                    outcome = ("error", "Cannot join: This project has been closed by the owner.")
+                else:
+                    existing_member = tx.query_one(
+                        "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
+                        (locked_project["id"], user_id)
+                    )
+                    if existing_member:
+                        tx.execute(
+                            "UPDATE invitations SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s AND status = 'pending'",
+                            (invitation_id,)
+                        )
+                        outcome = ("info", "You are already a member of this project.")
+                    else:
+                        member_count_row = tx.query_one(
+                            "SELECT COUNT(*) as count FROM team_members WHERE project_id = %s",
+                            (locked_project["id"],)
+                        )
+                        member_count = member_count_row["count"] if member_count_row else 0
+                        if member_count >= locked_project["max_members"]:
+                            outcome = ("error", "Cannot join: This project team has reached maximum capacity.")
+                        else:
+                            tx.execute(
+                                "INSERT INTO team_members (project_id, student_id, role) VALUES (%s, %s, 'member')",
+                                (locked_project["id"], user_id)
+                            )
+                            tx.execute(
+                                "UPDATE invitations SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s AND status = 'pending'",
+                                (invitation_id,)
+                            )
+                            if tx.last_rowcount != 1:
+                                raise RuntimeError("Invitation was already processed concurrently.")
+                            outcome = ("accepted", locked_project["title"])
+
+        if outcome[0] == "accepted":
+            project_title = outcome[1]
+            accept_inv_msg = f"{student_name} accepted your invitation and joined '{project_title}'!"
+            create_notification(invitation["sender_id"], accept_inv_msg)
+            _send_verified_email_notification(
+                invitation["sender_id"],
+                f"Invitation Accepted: {project_title}",
+                accept_inv_msg
+            )
+            flash(f"Success! You have joined '{project_title}'.", "success")
+        else:
+            flash(outcome[1], outcome[0])
     except Exception as e:
-        flash(f"Error joining project: {e}", "error")
+        logger.exception("Error accepting invitation %s (%s)", invitation_id, type(e).__name__)
+        flash("Could not join this project right now. Please try again.", "error")
 
     return redirect(next_page)
 
@@ -1650,58 +2304,84 @@ def decide_project_application(application_id):
             "UPDATE project_applications SET status = 'rejected', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
             (application_id,)
         )
-        create_notification(
+        decline_app_msg = f"Your application to join '{project['title']}' was declined by the project owner."
+        create_notification(app_record["applicant_id"], decline_app_msg)
+        _send_verified_email_notification(
             app_record["applicant_id"],
-            f"Your application to join '{project['title']}' was declined by the project owner."
+            f"Application Update: {project['title']}",
+            decline_app_msg
         )
         flash("Application rejected.", "info")
         return redirect(url_for("student_dashboard"))
 
-    # Before accepting: verify project is open, sufficient capacity remains, student not already a member
-    if project["status"] != "open":
-        flash("Cannot accept applicant: This project is closed.", "error")
-        return redirect(url_for("student_dashboard"))
-
-    member_count_row = db.query_one(
-        "SELECT COUNT(*) as count FROM team_members WHERE project_id = %s",
-        (project["id"],)
-    )
-    member_count = member_count_row["count"] if member_count_row else 0
-    if member_count >= project["max_members"]:
-        flash("Cannot accept applicant: This project team has reached maximum capacity.", "error")
-        return redirect(url_for("student_dashboard"))
-
-    existing_member = db.query_one(
-        "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
-        (project["id"], app_record["applicant_id"])
-    )
-    if existing_member:
-        db.execute(
-            "UPDATE project_applications SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
-            (application_id,)
-        )
-        flash(f"{applicant_name} is already a member of this project.", "info")
-        return redirect(url_for("student_dashboard"))
-
-    # Accept applicant atomically using transaction
+    # Accept applicant atomically with row locking (MySQL FOR UPDATE / SQLite BEGIN IMMEDIATE)
+    lock_suffix = " FOR UPDATE" if db.is_mysql else ""
     try:
         with db.transaction() as tx:
-            tx.execute(
-                "INSERT INTO team_members (project_id, student_id, role) VALUES (%s, %s, 'member')",
-                (project["id"], app_record["applicant_id"])
-            )
-            tx.execute(
-                "UPDATE project_applications SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
+            locked_app = tx.query_one(
+                f"SELECT id, project_id, applicant_id, owner_id, status FROM project_applications WHERE id = %s{lock_suffix}",
                 (application_id,)
             )
+            if not locked_app or locked_app["owner_id"] != user_id:
+                abort(403, description="Only the project creator can accept or reject applications for this project.")
+            if locked_app["status"] != "pending":
+                outcome = ("info", "This application has already been processed.")
+            else:
+                locked_project = tx.query_one(
+                    f"SELECT id, title, status, max_members FROM projects WHERE id = %s{lock_suffix}",
+                    (locked_app["project_id"],)
+                )
+                if not locked_project:
+                    outcome = ("error", "Project no longer exists.")
+                elif locked_project["status"] != "open":
+                    outcome = ("error", "Cannot accept applicant: This project is closed.")
+                else:
+                    existing_member = tx.query_one(
+                        "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
+                        (locked_project["id"], locked_app["applicant_id"])
+                    )
+                    if existing_member:
+                        tx.execute(
+                            "UPDATE project_applications SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s AND status = 'pending'",
+                            (application_id,)
+                        )
+                        outcome = ("info", f"{applicant_name} is already a member of this project.")
+                    else:
+                        member_count_row = tx.query_one(
+                            "SELECT COUNT(*) as count FROM team_members WHERE project_id = %s",
+                            (locked_project["id"],)
+                        )
+                        member_count = member_count_row["count"] if member_count_row else 0
+                        if member_count >= locked_project["max_members"]:
+                            outcome = ("error", "Cannot accept applicant: This project team has reached maximum capacity.")
+                        else:
+                            tx.execute(
+                                "INSERT INTO team_members (project_id, student_id, role) VALUES (%s, %s, 'member')",
+                                (locked_project["id"], locked_app["applicant_id"])
+                            )
+                            tx.execute(
+                                "UPDATE project_applications SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s AND status = 'pending'",
+                                (application_id,)
+                            )
+                            if tx.last_rowcount != 1:
+                                raise RuntimeError("Application was already processed concurrently.")
+                            outcome = ("accepted", locked_project["title"])
 
-        create_notification(
-            app_record["applicant_id"],
-            f"Congratulations! Your application to join '{project['title']}' was accepted by the project owner!"
-        )
-        flash(f"Application accepted! {applicant_name} has been added to '{project['title']}'.", "success")
+        if outcome[0] == "accepted":
+            project_title = outcome[1]
+            accept_app_msg = f"Congratulations! Your application to join '{project_title}' was accepted by the project owner!"
+            create_notification(app_record["applicant_id"], accept_app_msg)
+            _send_verified_email_notification(
+                app_record["applicant_id"],
+                f"Application Accepted: {project_title}",
+                accept_app_msg
+            )
+            flash(f"Application accepted! {applicant_name} has been added to '{project_title}'.", "success")
+        else:
+            flash(outcome[1], outcome[0])
     except Exception as e:
-        flash(f"Error accepting application: {e}", "error")
+        logger.exception("Error accepting application %s (%s)", application_id, type(e).__name__)
+        flash("Could not process this application right now. Please try again.", "error")
 
     return redirect(url_for("student_dashboard"))
 
@@ -1744,7 +2424,7 @@ def student_dashboard():
         s_rows = db.query_all("SELECT skill_name FROM project_required_skills WHERE project_id = %s", (p["id"],))
         p["required_skills"] = [s["skill_name"] for s in s_rows]
 
-    # 2. Projects I've Joined
+    # 2. Projects I've Joined (show all non-owner memberships regardless of role casing/customization)
     projects_joined = db.query_all(
         """SELECT p.*, sp.name as owner_name,
                   (SELECT COUNT(*) FROM team_members WHERE project_id = p.id) as member_count
@@ -1752,9 +2432,9 @@ def student_dashboard():
            JOIN projects p ON tm.project_id = p.id
            JOIN users u ON p.owner_id = u.id
            JOIN student_profiles sp ON u.id = sp.user_id
-           WHERE tm.student_id = %s AND tm.role = 'member'
+           WHERE tm.student_id = %s AND p.owner_id != %s
            ORDER BY tm.joined_at DESC""",
-        (user_id,)
+        (user_id, user_id)
     )
 
     # 3. Project Applications Received
@@ -1784,23 +2464,9 @@ def student_dashboard():
             "SELECT skill_name FROM project_required_skills WHERE project_id = %s",
             (app_item["project_id"],)
         )
-        req_skills = [r["skill_name"] for r in req_rows]
-        if req_skills:
-            matched = [s for s in req_skills if s.lower() in app_skills_set]
-            match_pct = int(round((len(matched) / len(req_skills)) * 100))
-            if match_pct >= 80:
-                m_rating = "Excellent Match"
-            elif match_pct >= 60:
-                m_rating = "Good Match"
-            elif match_pct >= 40:
-                m_rating = "Partial Match"
-            else:
-                m_rating = "Low Match"
-            app_item["match_percentage"] = match_pct
-            app_item["match_rating"] = m_rating
-        else:
-            app_item["match_percentage"] = 0
-            app_item["match_rating"] = "N/A"
+        match_result = calculate_skill_match([r["skill_name"] for r in req_rows], app_skills)
+        app_item["match_percentage"] = match_result["match_percentage"] if match_result["match_percentage"] is not None else 0
+        app_item["match_rating"] = match_result["match_rating"]
 
     # 4. My Submitted Applications
     my_applications = db.query_all(
@@ -2031,9 +2697,12 @@ def finalize_team(project_id):
             created_tasks_count += 1
 
             if assignee_id and assignee_id != user_id:
-                create_notification(
+                task_msg = f"You have been assigned task '{task_title}' for project '{project['title']}'."
+                create_notification(assignee_id, task_msg)
+                _send_verified_email_notification(
                     assignee_id,
-                    f"You have been assigned task '{task_title}' for project '{project['title']}'."
+                    f"New Task Assigned: {project['title']}",
+                    task_msg
                 )
 
         # 4. Save to MySQL & Publish Project
@@ -2045,9 +2714,12 @@ def finalize_team(project_id):
             )
             for s_id in valid_member_ids:
                 if s_id != user_id:
-                    create_notification(
+                    pub_msg = f"Project '{project['title']}' has been finalized and published! It is now featured on your student profile."
+                    create_notification(s_id, pub_msg)
+                    _send_verified_email_notification(
                         s_id,
-                        f"Project '{project['title']}' has been finalized and published! It is now featured on your student profile."
+                        f"Project Published: {project['title']}",
+                        pub_msg
                     )
             success_msg = f"Project '{project['title']}' has been finalized, saved to the database, and successfully published to participating students' profiles!"
         else:
@@ -2099,7 +2771,15 @@ def finalize_team(project_id):
 def create_task(project_id):
     user_id = session["user_id"]
 
-    # Verify authorization
+    project = db.query_one("SELECT id, title, owner_id FROM projects WHERE id = %s", (project_id,))
+    if not project:
+        abort(404, description="Project not found.")
+
+    # Only the project owner / team lead may create and assign tasks
+    if project["owner_id"] != user_id:
+        abort(403, description="Only the project owner / team lead can create and assign tasks.")
+
+    # Verify owner membership record exists on this project
     membership = db.query_one(
         "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
         (project_id, user_id)
@@ -2109,8 +2789,12 @@ def create_task(project_id):
 
     title = request.form.get("title", "").strip()
     description = request.form.get("description", "").strip()
-    assigned_to_raw = request.form.get("assigned_to", "")
-    status = request.form.get("status", "to_do")
+    assigned_to_raw = request.form.get("assigned_to", "").strip()
+    status = request.form.get("status", "to_do").strip().lower()
+    if status not in ("to_do", "in_progress", "completed"):
+        flash("Invalid task status.", "error")
+        return redirect(url_for("project_workspace", project_id=project_id))
+
     priority = request.form.get("priority", "medium").strip().lower()
     if priority not in ("low", "medium", "high"):
         priority = "medium"
@@ -2124,6 +2808,9 @@ def create_task(project_id):
     assigned_to = None
     if assigned_to_raw:
         assigned_to = safe_int(assigned_to_raw, default=None)
+        if assigned_to is None:
+            flash("Invalid task assignee selected.", "error")
+            return redirect(url_for("project_workspace", project_id=project_id))
         # Verify assignee is an authorized member of this project
         assignee_member = db.query_one(
             "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
@@ -2141,10 +2828,12 @@ def create_task(project_id):
 
     # Real notification on assignment (Section 12)
     if assigned_to and assigned_to != user_id:
-        project = db.query_one("SELECT title FROM projects WHERE id = %s", (project_id,))
-        create_notification(
+        task_msg = f"You were assigned task '{title}' in project '{project['title']}'."
+        create_notification(assigned_to, task_msg)
+        _send_verified_email_notification(
             assigned_to,
-            f"You were assigned task '{title}' in project '{project['title']}'."
+            f"New Task Assigned: {project['title']}",
+            task_msg
         )
 
     flash("Task created successfully.", "success")
@@ -2154,7 +2843,7 @@ def create_task(project_id):
 @student_required
 def update_task_status(task_id):
     user_id = session["user_id"]
-    new_status = request.form.get("status", "").strip()
+    new_status = request.form.get("status", "").strip().lower()
 
     if new_status not in ("to_do", "in_progress", "completed"):
         flash("Invalid task status.", "error")
@@ -2164,13 +2853,23 @@ def update_task_status(task_id):
     if not task:
         abort(404, description="Task not found.")
 
-    # Verify authorization
+    project = db.query_one("SELECT id, owner_id FROM projects WHERE id = %s", (task["project_id"],))
+    if not project:
+        abort(404, description="Project not found.")
+
+    # Verify team membership (blocks cross-team task modification)
     membership = db.query_one(
         "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
         (task["project_id"], user_id)
     )
     if not membership:
         abort(403, description="Unauthorized to update this task.")
+
+    # Only the project owner / team lead or the assigned member may update task status
+    is_owner = (project["owner_id"] == user_id)
+    is_assignee = (task["assigned_to"] is not None and task["assigned_to"] == user_id)
+    if not (is_owner or is_assignee):
+        abort(403, description="You can only update the status of tasks assigned to you.")
 
     db.execute("UPDATE tasks SET status = %s WHERE id = %s", (new_status, task_id))
     flash("Task status updated.", "info")
@@ -2312,195 +3011,229 @@ def search_external_projects(title: str, description: str = "", max_results: int
                 })
             return (results, None)
     except Exception as e:
-        return ([], str(e))
+        logger.warning("External repository search failed (%s): %s", type(e).__name__, e)
+        return ([], "External repository search is temporarily unavailable.")
+
+
+def _extract_mentioned_skills(text: str) -> list:
+    """Deterministically extract recognizable skills referenced in the submitted project text."""
+    lowered = (text or "").lower()
+    found = []
+    seen = set()
+    for alias, canonical in SKILL_ALIASES.items():
+        if canonical.lower() in seen:
+            continue
+        pattern = r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])"
+        if re.search(pattern, lowered):
+            seen.add(canonical.lower())
+            found.append(canonical)
+    # Also detect a small set of core stack terms common in student projects
+    for term, label in (
+        ("flask", "Flask"),
+        ("django", "Django"),
+        ("mysql", "MySQL"),
+        ("sqlite", "SQLite"),
+        ("rest api", "REST API"),
+        ("api", "API Development"),
+        ("bootstrap", "Bootstrap"),
+        ("git", "Git"),
+        ("testing", "Testing"),
+        ("security", "Security"),
+        ("database", "Database Design"),
+    ):
+        if label.lower() in seen:
+            continue
+        pattern = r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])"
+        if re.search(pattern, lowered):
+            seen.add(label.lower())
+            found.append(label)
+    return found
 
 
 def generate_idea_enhancements(title: str, description: str, college_matches: list, external_matches: list) -> dict:
     """
-    Generates meaningful, feasible unique features and a concrete suggested improved project idea
-    tailored specifically to the submitted concept, college similarities, and external evidence.
+    Deterministically generates practical, relevant project-improvement and team-readiness
+    suggestions derived from the submitted project title, description, college comparisons,
+    and external repository results. Does not use random output, external AI APIs, or
+    unrelated domain templates, and never claims to guarantee originality or detect plagiarism.
     """
-    combined_text = (title + " " + (description or "")).lower()
-    tokens = tokenize_text(combined_text)
+    clean_title = (title or "").strip()
+    clean_desc = (description or "").strip()
+    combined_text = f"{clean_title} {clean_desc}".strip()
+    title_tokens = tokenize_text(clean_title)
+    desc_tokens = tokenize_text(clean_desc)
+    all_tokens = title_tokens.union(desc_tokens)
 
-    is_attendance = any(w in tokens for w in ["attendance", "rollcall", "absent", "presence", "roll", "biometric"])
-    is_resume_hiring = any(w in tokens for w in ["resume", "cv", "hiring", "recruitment", "job", "applicant", "career"])
-    is_campus_event = any(w in tokens for w in ["campus", "event", "seminar", "workshop", "college", "club", "fest"])
-    is_ecommerce = any(w in tokens for w in ["ecommerce", "shop", "cart", "product", "store", "payment", "inventory", "order"])
-    is_healthcare = any(w in tokens for w in ["health", "medical", "hospital", "patient", "doctor", "disease", "clinic"])
-    is_security = any(w in tokens for w in ["security", "cyber", "crypto", "encryption", "auth", "firewall", "vulnerability"])
+    # Helpful fallback when there is not enough detail to generate meaningful suggestions
+    if len(clean_title) < 3 or len(all_tokens) < 3:
+        fallback_title = clean_title if clean_title else "Submitted Project Concept"
+        return {
+            "unique_features": [
+                {
+                    "feature": "Provide More Project Details for Tailored Suggestions",
+                    "motivation": "The submitted title and description do not contain enough specific information to compare effectively or identify needed skills and roles.",
+                    "uniqueness": "Adding the problem statement, target users, core modules, and planned technologies helps generate relevant improvement ideas.",
+                    "user_relevance": "A clearer problem scope helps classmates understand your project when applying or accepting team invitations.",
+                    "feasibility": "Update the title and description above and run the check again."
+                }
+            ],
+            "revised_title": f"{fallback_title} (Add Scope & Core Features)",
+            "revised_description": (
+                "Not enough project detail was provided to suggest a refined description. "
+                "Please include the specific problem you are solving, who will use the system, "
+                "its main features, and the technologies or skills required."
+            ),
+            "differentiators": [
+                "State the specific problem and target users your project addresses.",
+                "List the main modules or workflows you plan to build.",
+                "Identify the required technical skills so Smart Match can recommend balanced teammates."
+            ],
+            "differentiation_explanation": (
+                "These fallback guidelines are shown because the submitted input lacks enough descriptive keywords. "
+                "This tool compares textual overlap as an advisory aid and does not guarantee originality or detect plagiarism."
+            )
+        }
+
+    detected_skills = _extract_mentioned_skills(combined_text)
+    sorted_college = sorted(
+        (college_matches or []),
+        key=lambda m: -(m.get("score") or 0)
+    )
+    top_college = sorted_college[0] if sorted_college else None
+    top_college_score = int(top_college.get("score") or 0) if top_college else 0
+    close_college = top_college if (top_college and top_college_score >= 40) else None
+
+    ext_list = external_matches or []
+    ext_languages = []
+    seen_langs = set()
+    for em in ext_list:
+        lang = (em.get("language") or "").strip()
+        if lang and lang.lower() not in ("general", "none") and lang.lower() not in seen_langs:
+            seen_langs.add(lang.lower())
+            ext_languages.append(lang)
+
+    # Identify concrete focus keywords from the submitted description
+    focus_terms = sorted(all_tokens)[:5]
+    focus_summary = ", ".join(focus_terms)
 
     unique_features = []
+    differentiators = []
 
-    if is_attendance:
-        unique_features.append({
-            "feature": "Dynamic Time-Limited QR Codes with Classroom Geofencing",
-            "motivation": "Existing attendance systems rely on static ID scans or credentials that allow buddy punching and proxy check-ins.",
-            "uniqueness": "Generates refreshing 15-second OTP QR codes bound to the classroom Wi-Fi IP and GPS radius.",
-            "user_relevance": "Prevents unauthorized proxies while speeding up roll-call for faculty across 60+ students.",
-            "feasibility": "Easily implemented in Python Flask with HTML5 Geolocation API and Python qrcode library."
-        })
-        unique_features.append({
-            "feature": "Automated Low-Attendance Risk Alerts & SMS Escalation",
-            "motivation": "Standard systems only display tables without proactively alerting students before falling below the 75% cutoff.",
-            "uniqueness": "Predicts absenteeism patterns and triggers automated notifications to students and faculty mentors.",
-            "user_relevance": "Ensures students are warned in advance before semester exam eligibility deadlines.",
-            "feasibility": "Scheduled background jobs using Python and email/webhook alerts."
-        })
-        unique_features.append({
-            "feature": "Offline Batch Roll-Call with Background Sync",
-            "motivation": "Campus classrooms frequently suffer from dead zones and unstable mobile connectivity.",
-            "uniqueness": "Allows teachers to mark attendance offline in browser storage, auto-syncing when network returns.",
-            "user_relevance": "Ensures no roll-call disruptions even during campus internet outages.",
-            "feasibility": "Standard vanilla JavaScript Service Worker and LocalStorage queue."
-        })
-        unique_features.append({
-            "feature": "Multi-Factor Biometric Verification Fallback",
-            "motivation": "Face recognition or card taps alone fail on low-light cameras or misplaced student RFID tags.",
-            "uniqueness": "Provides multi-mode verification (Facial verification with Bluetooth beacon fallback).",
-            "user_relevance": "Guarantees 100% check-in reliability in crowded lecture halls.",
-            "feasibility": "Lightweight client-side face-api.js or OpenCV Python backend."
-        })
-        revised_title = f"{title.strip()} with Geofenced Dynamic QR & Offline Sync"
-        revised_description = (
-            f"An advanced evolution of {title.strip()} featuring dynamic rotating QR codes with classroom "
-            f"geofencing to eliminate proxy check-ins, offline roll-call synchronization for connectivity dead zones, "
-            f"and automated proactive eligibility warnings for academic advisors."
+    # 1. Existing Project Comparison & Scope Refinement
+    if close_college:
+        matched_title = close_college.get("title") or "an existing college project"
+        matched_tokens = tokenize_text(
+            f"{close_college.get('title') or ''} {close_college.get('description') or ''}"
         )
-        differentiators = [
-            "Time-limited rotating QR codes bound to classroom GPS radius to prevent proxy check-ins",
-            "Offline-first client synchronization ensuring zero downtime during campus network dead zones",
-            "Automated predictive low-attendance alerts sent to students before exam cutoffs",
-            "Comprehensive visual attendance trend analytics for departmental heads"
-        ]
-
-    elif is_resume_hiring:
+        overlap = sorted(all_tokens.intersection(matched_tokens))[:4]
+        overlap_text = ", ".join(overlap) if overlap else focus_summary
         unique_features.append({
-            "feature": "Explainable Matching Breakdown & Skill Gap Roadmap",
-            "motivation": "Existing resume matchers give a flat score without explaining why a candidate fell short.",
-            "uniqueness": "Highlights exact missing competencies and suggests specific free certifications or learning paths.",
-            "user_relevance": "Helps students understand how to upgrade their resumes rather than just receiving rejections.",
-            "feasibility": "Keyword intersection analysis mapped against predefined curriculum skill ontologies."
+            "feature": f"Differentiate Scope from '{matched_title}'",
+            "motivation": f"Your concept shows {top_college_score}% textual overlap with '{matched_title}' around terms such as {overlap_text}.",
+            "uniqueness": "Narrow your proposal to a distinct user group, clearer workflow gap, or additional module that the existing project does not emphasize.",
+            "user_relevance": "Helps reviewers and potential teammates immediately see what new value your team is building.",
+            "feasibility": "Review the matched college project details and refine your problem statement before creating or finalizing your team."
         })
-        unique_features.append({
-            "feature": "Blind / Anonymous Resume Screening Mode",
-            "motivation": "Standard ATS platforms show personal identifiers that can introduce unconscious demographic bias.",
-            "uniqueness": "Redacts candidate names, photos, gender, and addresses during initial recruiter shortlisting.",
-            "user_relevance": "Promotes fair merit-based evaluation and equal opportunities for all graduates.",
-            "feasibility": "Regex-based PII mask prior to recruiter evaluation view."
-        })
-        unique_features.append({
-            "feature": "Multi-Format Parsing (PDF, DOCX, TXT, Scanned Images)",
-            "motivation": "Many applicant systems fail when students upload non-standard document formats.",
-            "uniqueness": "Dual-engine extraction with OCR fallback for graphical or LaTeX resume layouts.",
-            "user_relevance": "Ensures no candidate is disqualified due to resume layout formatting variations.",
-            "feasibility": "Python pdfplumber and Tesseract OCR integration."
-        })
-        unique_features.append({
-            "feature": "Interactive Interview Question Generator",
-            "motivation": "Recruiters and students need targeted technical questions based on the candidate's stated projects.",
-            "uniqueness": "Generates customized interview prompts targeting the specific libraries and frameworks found on the CV.",
-            "user_relevance": "Provides high-value interview preparation for student applicants and technical interviewers.",
-            "feasibility": "Rule-based skill prompt mapping in Flask backend."
-        })
-        revised_title = f"{title.strip()} with Skill Gap Roadmaps & Bias-Free Screening"
-        revised_description = (
-            f"An intelligent candidate ranking system incorporating explainable skill gap roadmaps for applicants, "
-            f"anonymized blind evaluation to prevent screening bias, and multi-format ATS extraction with OCR fallback."
+        differentiators.append(
+            f"Explicitly document how your scope differs from '{matched_title}' ({top_college_score}% textual overlap)."
         )
-        differentiators = [
-            "Explainable skill gap analysis providing actionable learning roadmaps for unmatched skills",
-            "Anonymized blind evaluation mode to eliminate demographic recruitment bias",
-            "Multi-format ATS parsing supporting both digital PDFs and graphic resume templates",
-            "Targeted technical interview prompt generation based on extracted project proficiencies"
-        ]
-
-    elif is_campus_event:
-        unique_features.append({
-            "feature": "Interactive Venue Navigation & Heatmap",
-            "motivation": "Existing campus portals only list dates without indoor maps or crowd status.",
-            "uniqueness": "Interactive campus floorplan showing real-time workshop room locations and crowd density.",
-            "user_relevance": "Prevents students from getting lost in large multi-block engineering campus auditoriums.",
-            "feasibility": "SVG floorplans rendered in vanilla JavaScript with coordinates."
-        })
-        unique_features.append({
-            "feature": "Peer Skill-Matching for Hackathons & Team Events",
-            "motivation": "Event platforms handle registration but leave participants stranded looking for balanced teams.",
-            "uniqueness": "Automated teammate recommendation pairing developers, designers, and domain experts.",
-            "user_relevance": "Boosts student participation by helping solo attendees find complementary teams.",
-            "feasibility": "Skill Jaccard matching using the existing student profile skills table."
-        })
-        unique_features.append({
-            "feature": "Instant Digital Certificate Issuance with Cryptographic Verification",
-            "motivation": "Paper certificates take weeks to distribute and are difficult for employers to verify.",
-            "uniqueness": "Issues digitally signed PDF participation certificates with unique QR verification URLs.",
-            "user_relevance": "Students can immediately embed verified certificates on LinkedIn or digital portfolios.",
-            "feasibility": "ReportLab PDF generation and sha256 certificate hash verification in Flask."
-        })
-        unique_features.append({
-            "feature": "Real-Time Q&A and Upvoting for Live Sessions",
-            "motivation": "Audience questions in large auditoriums are chaotic and often dominated by a few voices.",
-            "uniqueness": "Live question queue where attendees upvote the most relevant questions for keynote speakers.",
-            "user_relevance": "Fosters engaging, democratic interaction during campus seminars and tech talks.",
-            "feasibility": "REST polling or Server-Sent Events in vanilla JavaScript."
-        })
-        revised_title = f"{title.strip()} with Teammate Matching & Digital Certificate Verification"
-        revised_description = (
-            f"A comprehensive campus engagement hub featuring automated peer skill-matching for hackathons, "
-            f"cryptographically verifiable instant digital certificates, and interactive venue navigation."
-        )
-        differentiators = [
-            "Peer skill-matching algorithm to form balanced teams for campus hackathons and competitions",
-            "Automated cryptographic verification and instant PDF certificate generation",
-            "Interactive campus block navigation with event room routing",
-            "Audience Q&A upvoting queue for technical keynote sessions"
-        ]
-
     else:
         unique_features.append({
-            "feature": "Role-Based Granular Access & Audit Logging",
-            "motivation": "Generic projects frequently lack separation of privileges between administrators, coordinators, and students.",
-            "uniqueness": "Strict role-based access control with tamper-evident timestamped audit trails.",
-            "user_relevance": "Ensures institutional accountability and meets institutional data privacy requirements.",
-            "feasibility": "Flask decorators and dedicated audit logs table in MySQL."
+            "feature": "Sharpen Problem Scope & Measurable Deliverables",
+            "motivation": "No closely matching project (40%+ textual overlap) was found in the college records searched, so clarity of scope is your biggest advantage.",
+            "uniqueness": f"Define concrete deliverables around your core topics ({focus_summary}) rather than broad goals.",
+            "user_relevance": "Makes your project easier for teammates to understand, apply to, and evaluate during reviews.",
+            "feasibility": "Break your proposal into 3–4 clearly bounded modules achievable within a final-year semester."
         })
-        unique_features.append({
-            "feature": "Offline-First Data Entry with Auto-Synchronization",
-            "motivation": "Most web apps fail completely when network connectivity drops momentarily.",
-            "uniqueness": "Caches form submissions in client storage and transmits them seamlessly when connection restores.",
-            "user_relevance": "Provides reliable uninterrupted user experience on mobile and desktop networks.",
-            "feasibility": "Vanilla JS LocalStorage queue and window online/offline event listeners."
-        })
-        unique_features.append({
-            "feature": "Real-Time Visual Analytics & Exportable Reports",
-            "motivation": "Existing systems trap records in raw tables without high-level actionable insights.",
-            "uniqueness": "Custom interactive metrics dashboard with one-click PDF and CSV export capabilities.",
-            "user_relevance": "Empowers coordinators and managers to make data-driven administrative decisions.",
-            "feasibility": "Lightweight CSS/Canvas charting and standard CSV generation in Flask."
-        })
-        unique_features.append({
-            "feature": "Multilingual UI Localization Support",
-            "motivation": "Systems designed only in English exclude non-native regional language users.",
-            "uniqueness": "Supports seamless switching between English and regional language UI interfaces.",
-            "user_relevance": "Greatly expands accessibility for diverse student and faculty demographics.",
-            "feasibility": "Client-side JSON localization dictionaries in vanilla JavaScript."
-        })
-        revised_title = f"{title.strip()} with Offline-First Sync & Analytics"
-        revised_description = (
-            f"An enhanced implementation of {title.strip()} integrating offline-first data caching with automatic "
-            f"synchronization, granular role-based audit logging, and actionable visual reporting."
+        differentiators.append(
+            f"Focus on clearly scoped, testable deliverables centered on: {focus_summary}."
         )
-        differentiators = [
-            "Offline-first client caching ensuring uninterrupted workflow during network drops",
-            "Detailed administrative audit trails recording timestamped operational events",
-            "Visual analytics dashboard with exportable departmental summaries",
-            "Accessible multilingual user interface supporting regional languages"
-        ]
+
+    # 2. Required Skill Identification
+    if detected_skills:
+        skill_list_str = ", ".join(detected_skills[:6])
+        unique_features.append({
+            "feature": "Align Required Skills with Project Modules",
+            "motivation": f"Your description references these technical areas: {skill_list_str}.",
+            "uniqueness": "Listing exact, normalized required skills when creating the project improves teammate recommendations in Smart Match.",
+            "user_relevance": "Allows students with matching abilities to discover your project in Explore Projects and see accurate match percentages.",
+            "feasibility": "Add the confirmed stack as comma-separated required skills in Create Project or Edit Project."
+        })
+        differentiators.append(
+            f"Map required team skills explicitly ({skill_list_str}) so Smart Match ranks suitable teammates accurately."
+        )
+    else:
+        unique_features.append({
+            "feature": "Identify Explicit Required Skills",
+            "motivation": "Your submitted description does not yet specify concrete programming languages, frameworks, or database technologies.",
+            "uniqueness": "Defining 3–5 specific technical skills prevents skill mismatches after team formation.",
+            "user_relevance": "Helps Smart Match recommend students who can realistically contribute from week one.",
+            "feasibility": "Decide on your frontend, backend, database, and testing stack and add them as required skills."
+        })
+        differentiators.append(
+            "Add concrete required skills (e.g., frontend, backend, database, testing) to enable accurate teammate matching."
+        )
+
+    # 3. Team Skill Balance & Role Distribution
+    unique_features.append({
+        "feature": "Plan Balanced Team Roles & Skill Coverage",
+        "motivation": "Student teams often recruit overlapping skill sets while leaving database, testing, or documentation unassigned.",
+        "uniqueness": "Assign distinct responsibilities across implementation, data management, UI/validation, and QA using the Finalize Team role workflow.",
+        "user_relevance": "Clarifies ownership so every member knows what part of the project they are responsible for.",
+        "feasibility": "Use the existing 'Finalize Team & Assign Roles' page once your team members are confirmed."
+    })
+    differentiators.append(
+        "Distribute complementary team roles across core implementation, data layer, interface/validation, and testing."
+    )
+
+    # 4. Project Collaboration, Progress Management & External Context
+    if ext_list:
+        lang_note = f" (common languages in results: {', '.join(ext_languages[:3])})" if ext_languages else ""
+        unique_features.append({
+            "feature": "Address Gaps Seen in External Repositories & Track Progress",
+            "motivation": f"External search returned {len(ext_list)} related public repository result(s){lang_note}.",
+            "uniqueness": "Compare what those repositories omit for your intended users, then translate missing capabilities into tracked workspace tasks with deadlines and priorities.",
+            "user_relevance": "Turns comparison findings directly into an actionable semester roadmap for your team.",
+            "feasibility": "Create prioritized tasks with assignees and target dates inside the Project Workspace."
+        })
+        differentiators.append(
+            f"Review the {len(ext_list)} external repository result(s) to pinpoint missing user features and convert them into workspace tasks."
+        )
+    else:
+        unique_features.append({
+            "feature": "Structure Milestones & Task Progress Tracking",
+            "motivation": "Without clear milestones and status updates, teams struggle to measure progress before final review.",
+            "uniqueness": "Break the proposed system into small deliverable tasks with assignees, priorities, and target deadlines in the Team Workspace.",
+            "user_relevance": "Keeps all team members aligned and makes completion percentage reflect real work completed.",
+            "feasibility": "Use the existing Team Workspace task tracker with To Do, In Progress, and Completed statuses."
+        })
+        differentiators.append(
+            "Organize implementation into prioritized workspace tasks with clear assignees and target deadlines."
+        )
+
+    # Build deterministic revised proposal grounded in the student's actual title & description
+    if close_college:
+        revised_title = f"{clean_title} (Refined Scope & Differentiated Workflow)"
+        revised_description = (
+            f"A refined version of '{clean_title}' that differentiates from '{close_college.get('title')}' "
+            f"({top_college_score}% textual overlap) by clearly targeting a distinct user need, defining explicit "
+            f"required skills"
+            f"{(' such as ' + ', '.join(detected_skills[:4])) if detected_skills else ''}, "
+            f"assigning complementary team roles, and tracking deliverables through structured workspace tasks."
+        )
+    else:
+        revised_title = f"{clean_title} (Scoped Plan with Balanced Team Execution)"
+        revised_description = (
+            f"A structured project plan for '{clean_title}' focusing on clearly defined deliverables around "
+            f"{focus_summary}, explicit required skills"
+            f"{(' including ' + ', '.join(detected_skills[:4])) if detected_skills else ''}, "
+            f"balanced team role distribution, and milestone-based task tracking inside the Team Workspace."
+        )
 
     diff_explanation = (
-        f"While existing projects in this domain typically deliver basic record management and static CRUD interfaces, "
-        f"this proposed enhanced version differentiates itself by introducing proactive automation, robust offline capabilities, "
-        f"and verifiable output metrics that directly address the gaps identified in related implementations."
+        "These suggestions are generated deterministically from your submitted title, description, "
+        "college repository comparisons, and external search results. Textual similarity is an advisory "
+        "indicator only and does not guarantee originality or detect plagiarism."
     )
 
     return {
@@ -2864,7 +3597,8 @@ def admin_dashboard():
     # Filtered requests query
     if status_filter == "pending":
         requests_list = db.query_all(
-            """SELECT u.id, u.email, u.register_number, u.status, u.created_at, u.updated_at,
+            """SELECT u.id, u.email, u.username, u.register_number, u.status, u.email_verified,
+                      u.rejection_reason, u.created_at, u.updated_at,
                       sp.name, sp.department, sp.semester, sp.section
                FROM users u
                JOIN student_profiles sp ON u.id = sp.user_id
@@ -2873,7 +3607,8 @@ def admin_dashboard():
         )
     elif status_filter == "approved":
         requests_list = db.query_all(
-            """SELECT u.id, u.email, u.register_number, u.status, u.created_at, u.updated_at,
+            """SELECT u.id, u.email, u.username, u.register_number, u.status, u.email_verified,
+                      u.rejection_reason, u.created_at, u.updated_at,
                       sp.name, sp.department, sp.semester, sp.section,
                       (SELECT COUNT(*) FROM student_skills WHERE user_id = u.id) as skills_count
                FROM users u
@@ -2883,7 +3618,8 @@ def admin_dashboard():
         )
     elif status_filter == "rejected":
         requests_list = db.query_all(
-            """SELECT u.id, u.email, u.register_number, u.status, u.created_at, u.updated_at,
+            """SELECT u.id, u.email, u.username, u.register_number, u.status, u.email_verified,
+                      u.rejection_reason, u.created_at, u.updated_at,
                       sp.name, sp.department, sp.semester, sp.section
                FROM users u
                JOIN student_profiles sp ON u.id = sp.user_id
@@ -2892,7 +3628,8 @@ def admin_dashboard():
         )
     else:  # all
         requests_list = db.query_all(
-            """SELECT u.id, u.email, u.register_number, u.status, u.created_at, u.updated_at,
+            """SELECT u.id, u.email, u.username, u.register_number, u.status, u.email_verified,
+                      u.rejection_reason, u.created_at, u.updated_at,
                       sp.name, sp.department, sp.semester, sp.section
                FROM users u
                JOIN student_profiles sp ON u.id = sp.user_id
@@ -2902,12 +3639,16 @@ def admin_dashboard():
 
     # Maintain existing pending_requests and approved_students for backward compatibility
     pending_requests = [r for r in requests_list if r["status"] == "pending"] if status_filter in ("pending", "all") else db.query_all(
-        """SELECT u.id, u.email, u.register_number, u.status, u.created_at, u.updated_at, sp.name, sp.department, sp.semester, sp.section
+        """SELECT u.id, u.email, u.username, u.register_number, u.status, u.email_verified,
+                  u.rejection_reason, u.created_at, u.updated_at,
+                  sp.name, sp.department, sp.semester, sp.section
            FROM users u JOIN student_profiles sp ON u.id = sp.user_id
            WHERE u.role = 'student' AND u.status = 'pending' ORDER BY u.created_at ASC"""
     )
     approved_students = db.query_all(
-        """SELECT u.id, u.email, u.register_number, u.status, u.created_at, u.updated_at, sp.name, sp.department, sp.semester, sp.section,
+        """SELECT u.id, u.email, u.username, u.register_number, u.status, u.email_verified,
+                  u.rejection_reason, u.created_at, u.updated_at,
+                  sp.name, sp.department, sp.semester, sp.section,
                   (SELECT COUNT(*) FROM student_skills WHERE user_id = u.id) as skills_count
            FROM users u JOIN student_profiles sp ON u.id = sp.user_id
            WHERE u.role = 'student' AND u.status = 'approved' ORDER BY sp.name ASC"""
@@ -2989,12 +3730,19 @@ def admin_dashboard():
 def decide_account_request(user_id):
     decision = request.form.get("decision", "").strip().lower()
     current_filter = request.form.get("current_filter") or request.args.get("status") or "pending"
+    rejection_reason = request.form.get("rejection_reason", "").strip()[:500]
 
     if decision not in ("approve", "reject"):
         flash("Invalid decision.", "error")
         return redirect(url_for("admin_dashboard", status=current_filter))
 
-    user = db.query_one("SELECT * FROM users WHERE id = %s AND role = 'student'", (user_id,))
+    user = db.query_one(
+        """SELECT u.*, sp.name AS profile_name
+           FROM users u
+           LEFT JOIN student_profiles sp ON u.id = sp.user_id
+           WHERE u.id = %s AND u.role = 'student'""",
+        (user_id,)
+    )
     if not user:
         abort(404, description="Student account request not found.")
 
@@ -3007,25 +3755,56 @@ def decide_account_request(user_id):
         flash("This student account has already been rejected.", "info")
         return redirect(url_for("admin_dashboard", status=current_filter))
 
+    if decision == "approve" and not user.get("email_verified"):
+        flash("Cannot approve account: This student has not verified their email OTP yet.", "error")
+        return redirect(url_for("admin_dashboard", status=current_filter))
+
+    if decision == "reject" and not rejection_reason:
+        flash("Please provide a rejection reason before rejecting this student registration request.", "error")
+        return redirect(url_for("admin_dashboard", status=current_filter))
+
+    student_name = user.get("profile_name") or user.get("email") or "Student"
     new_status = "approved" if decision == "approve" else "rejected"
-    # Save status change and timestamp in MySQL
-    db.execute(
-        "UPDATE users SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
-        (new_status, user_id)
-    )
+
+    with db.transaction() as tx:
+        if new_status == "approved":
+            tx.execute(
+                "UPDATE users SET status = 'approved', rejection_reason = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = %s AND role = 'student'",
+                (user_id,)
+            )
+        else:
+            tx.execute(
+                "UPDATE users SET status = 'rejected', rejection_reason = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s AND role = 'student'",
+                (rejection_reason, user_id)
+            )
 
     if new_status == "approved":
         create_notification(
             user_id,
             "Your student account request has been approved! You can now log in and access the platform."
         )
-        flash("Student account approved successfully.", "success")
+        sent_ok, mail_err = send_account_approval_email(
+            user["email"],
+            student_name,
+            url_for("login", _external=True)
+        )
+        if sent_ok:
+            flash("Student account approved and confirmation email sent successfully.", "success")
+        else:
+            flash(f"Student account approved, though confirmation email was not sent ({mail_err}).", "warning")
     else:
         create_notification(
             user_id,
-            "Your registration request was rejected by the Admin. Please contact the college project administrator for further information."
+            f"Your registration request was rejected by the Admin. Reason: {rejection_reason}"
         )
-        flash("Student account request rejected.", "info")
+        if user.get("email_verified"):
+            sent_ok, mail_err = send_account_rejection_email(user["email"], student_name, rejection_reason)
+            if sent_ok:
+                flash("Student account request rejected and rejection notification email sent.", "info")
+            else:
+                flash(f"Student account request rejected, though notification email was not sent ({mail_err}).", "warning")
+        else:
+            flash("Student account request rejected.", "info")
 
     return redirect(url_for("admin_dashboard", status=current_filter))
 

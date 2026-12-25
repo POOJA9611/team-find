@@ -93,7 +93,10 @@
               <tr>
                 <td>
                   <strong>{{ req.name }}</strong>
-                  <div style="font-size: 11px; color: var(--color-text-secondary);">{{ req.email }}</div>
+                  <div style="font-size: 11px; color: var(--color-text-secondary);">
+                    {{ req.email }}
+                    {% if req.username %}&bull; @{{ req.username }}{% endif %}
+                  </div>
                 </td>
                 <td>
                   {% if req.register_number %}
@@ -107,9 +110,19 @@
                 <td>{{ req.department }}</td>
                 <td>Semester {{ req.semester }} {% if req.section %}&bull; {{ req.section }}{% endif %}</td>
                 <td>
-                  <span class="badge {% if req.status == 'approved' %}badge-success{% elif req.status == 'pending' %}badge-warning{% else %}badge-danger{% endif %}">
-                    {{ req.status|capitalize }}
-                  </span>
+                  <div style="display: flex; flex-direction: column; gap: 4px; align-items: flex-start;">
+                    <span class="badge {% if req.status == 'approved' %}badge-success{% elif req.status == 'pending' %}badge-warning{% else %}badge-danger{% endif %}">
+                      {{ req.status|capitalize }}
+                    </span>
+                    {% if req.email_verified %}
+                      <span class="badge badge-success" style="font-size: 10px;">Email Verified</span>
+                    {% else %}
+                      <span class="badge badge-warning" style="font-size: 10px;">Unverified Email</span>
+                    {% endif %}
+                    {% if req.status == 'rejected' and req.rejection_reason %}
+                      <span style="font-size: 11px; color: #991b1b; max-width: 190px;">Reason: {{ req.rejection_reason }}</span>
+                    {% endif %}
+                  </div>
                 </td>
                 <td style="font-size: 11px; color: var(--color-text-secondary);">
                   <div>Submitted: {{ req.created_at }}</div>
@@ -118,18 +131,19 @@
                   {% endif %}
                 </td>
                 <td style="text-align: right;">
-                  <div style="display: inline-flex; gap: 8px;">
+                  <div style="display: inline-flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end;">
                     {% if req.status == 'pending' %}
                       <form method="POST" action="{{ url_for('decide_account_request', user_id=req.id) }}" style="display: inline;">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <input type="hidden" name="current_filter" value="{{ status_filter }}">
                         <input type="hidden" name="decision" value="approve">
-                        <button type="submit" class="btn btn-success btn-sm">Approve</button>
+                        <button type="submit" class="btn btn-success btn-sm" {% if not req.email_verified %}disabled title="Email OTP verification must be completed before Admin approval"{% endif %}>Approve</button>
                       </form>
-                      <form method="POST" action="{{ url_for('decide_account_request', user_id=req.id) }}" style="display: inline;">
+                      <form method="POST" action="{{ url_for('decide_account_request', user_id=req.id) }}" style="display: inline-flex; gap: 4px; align-items: center;">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <input type="hidden" name="current_filter" value="{{ status_filter }}">
                         <input type="hidden" name="decision" value="reject">
+                        <input type="text" name="rejection_reason" class="form-input" placeholder="Rejection reason *" required style="width: 145px; padding: 4px 8px; font-size: 11px;">
                         <button type="submit" class="btn btn-danger btn-sm">Reject</button>
                       </form>
                     {% elif req.status == 'rejected' %}
@@ -137,15 +151,16 @@
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <input type="hidden" name="current_filter" value="{{ status_filter }}">
                         <input type="hidden" name="decision" value="approve">
-                        <button type="submit" class="btn btn-outline btn-sm" style="color: var(--color-success); border-color: var(--color-success);">
+                        <button type="submit" class="btn btn-outline btn-sm" style="color: var(--color-success); border-color: var(--color-success);" {% if not req.email_verified %}disabled title="Email OTP verification must be completed before Admin approval"{% endif %}>
                           Re-Approve
                         </button>
                       </form>
                     {% elif req.status == 'approved' %}
-                      <form method="POST" action="{{ url_for('decide_account_request', user_id=req.id) }}" style="display: inline;">
+                      <form method="POST" action="{{ url_for('decide_account_request', user_id=req.id) }}" style="display: inline-flex; gap: 4px; align-items: center;">
                         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                         <input type="hidden" name="current_filter" value="{{ status_filter }}">
                         <input type="hidden" name="decision" value="reject">
+                        <input type="text" name="rejection_reason" class="form-input" placeholder="Reason to revoke *" required style="width: 140px; padding: 4px 8px; font-size: 11px;">
                         <button type="submit" class="btn btn-outline btn-sm" style="color: var(--color-error); border-color: var(--color-error);">
                           Revoke / Reject
                         </button>

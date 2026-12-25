@@ -14,9 +14,9 @@
 
     <form method="GET" action="{{ url_for('check_registration_status') }}">
       <div class="form-group">
-        <label class="form-label" for="email">Student Email Address *</label>
-        <input type="email" id="email" name="email" class="form-input" required placeholder="e.g. sarah@student.edu" value="{{ email_query }}">
-        <div class="form-help">Enter the email you provided when submitting your student registration request.</div>
+        <label class="form-label" for="email">Student Email Address or Username *</label>
+        <input type="text" id="email" name="email" class="form-input" required placeholder="e.g. sarah@student.edu or sarah_dev" value="{{ email_query }}">
+        <div class="form-help">Enter the email or username you provided when submitting your student registration request.</div>
       </div>
 
       <div style="margin-top: 20px; display: flex; gap: 10px;">
@@ -83,36 +83,47 @@
       <!-- Detail Box -->
       <div style="padding: 14px 16px; background: var(--color-bg); border-radius: var(--radius-md); font-size: 13px; line-height: 1.5; color: var(--color-text-main); margin-bottom: 20px;">
         {% if status_info.status == 'pending' %}
-          Your account is awaiting Admin approval. You will be able to log in after your account is approved.
+          {% if not status_info.email_verified %}
+            <strong>Email OTP Verification Required:</strong> Please verify your email address using the 6-digit OTP sent to your inbox before the Admin reviews your account.
+          {% else %}
+            <strong>Email Verified &bull; Pending Admin Approval:</strong> Your email is verified and your account is awaiting manual Administrator approval.
+          {% endif %}
         {% elif status_info.status == 'approved' %}
-          Your registration request was approved by the Administrator. You can now log in with your registered credentials.
+          Your registration request was approved by the Administrator. You can now log in with your registered email or username and password.
         {% else %}
-          Your registration request was rejected by the Admin. Please contact the college project administrator for further information.
+          Your registration request was rejected by the Admin.
+          {% if status_info.rejection_reason %}
+            <div style="margin-top: 8px; padding: 10px 12px; background: #fff5f5; border: 1px solid #fecaca; border-radius: 6px; color: #991b1b;">
+              <strong>Rejection Reason:</strong> {{ status_info.rejection_reason }}
+            </div>
+          {% endif %}
         {% endif %}
       </div>
 
-      <!-- Account Summary Info -->
+      <!-- Account Summary Info (Minimum non-personal status fields only) -->
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; font-size: 12px; padding: 12px 0; border-top: 1px solid var(--color-border); border-bottom: 1px solid var(--color-border); margin-bottom: 20px;">
         <div>
-          <span style="color: var(--color-text-secondary); display: block;">Student Name:</span>
-          <strong>{{ status_info.name }}</strong>
+          <span style="color: var(--color-text-secondary); display: block;">Email Verification:</span>
+          {% if status_info.email_verified %}
+            <span class="badge badge-success">Verified</span>
+          {% else %}
+            <span class="badge badge-warning">Pending OTP Verification</span>
+          {% endif %}
         </div>
         <div>
-          <span style="color: var(--color-text-secondary); display: block;">Register Number:</span>
-          <strong>{{ status_info.register_number or 'Not Recorded' }}</strong>
-        </div>
-        <div>
-          <span style="color: var(--color-text-secondary); display: block;">Department:</span>
-          <strong>{{ status_info.department }}</strong>
+          <span style="color: var(--color-text-secondary); display: block;">Approval Status:</span>
+          <strong style="text-transform: capitalize;">{{ status_info.status }}</strong>
         </div>
         <div>
           <span style="color: var(--color-text-secondary); display: block;">Submitted Date:</span>
           <span>{{ status_info.submitted_at }}</span>
         </div>
+        {% if status_info.updated_at %}
         <div>
-          <span style="color: var(--color-text-secondary); display: block;">Current Status:</span>
-          <strong style="text-transform: capitalize;">{{ status_info.status }}</strong>
+          <span style="color: var(--color-text-secondary); display: block;">Last Updated:</span>
+          <span>{{ status_info.updated_at }}</span>
         </div>
+        {% endif %}
       </div>
 
       <!-- Action Buttons -->
@@ -122,10 +133,17 @@
             Sign In Now &rarr;
           </a>
         {% elif status_info.status == 'pending' %}
-          <a href="{{ url_for('check_registration_status', email=status_info.email) }}" class="btn btn-outline btn-sm">
-            Check Again
-          </a>
-          <a href="{{ url_for('login') }}" class="btn btn-primary btn-sm">
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            {% if not status_info.email_verified %}
+              <a href="{{ url_for('verify_otp', email=status_info.lookup_email) if status_info.lookup_email else url_for('verify_otp') }}" class="btn btn-primary btn-sm">
+                Verify Email OTP
+              </a>
+            {% endif %}
+            <a href="{{ url_for('check_registration_status', email=status_info.lookup_email) if status_info.lookup_email else url_for('check_registration_status') }}" class="btn btn-outline btn-sm">
+              Check Again
+            </a>
+          </div>
+          <a href="{{ url_for('login') }}" class="btn btn-outline btn-sm">
             Go to Sign In
           </a>
         {% else %}

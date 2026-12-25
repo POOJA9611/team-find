@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import sqlite3
@@ -6,15 +7,19 @@ import pymysql
 from pymysql.cursors import DictCursor
 from config import Config
 
+logger = logging.getLogger(__name__)
+
 class TransactionContext:
     def __init__(self, cur, is_mysql, adapt_query_func):
         self.cur = cur
         self.is_mysql = is_mysql
         self.adapt_query = adapt_query_func
+        self.last_rowcount = 0
 
     def execute(self, sql, params=None):
         adapted = self.adapt_query(sql)
         self.cur.execute(adapted, params or ())
+        self.last_rowcount = self.cur.rowcount
         return self.cur.lastrowid
 
     def query_one(self, sql, params=None):
@@ -36,10 +41,24 @@ class TransactionContext:
 class DatabaseManager:
     def __init__(self):
         self.is_mysql = False
+        self.active_engine = None
         self.connection_error = None
+        self.schema_error = None
         self._test_connection()
 
+    @staticmethod
+    def _strip_sql_comments(stmt: str) -> str:
+        """Remove leading/standalone SQL '--' comment lines from a statement."""
+        lines = []
+        for line in stmt.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("--"):
+                continue
+            lines.append(line)
+        return "\n".join(lines).strip()
+
     def _test_connection(self):
+        mysql_connected = False
         try:
             # Step 1: Connect to MySQL server (without specifying DB first to allow auto-creation if needed)
             server_conn = pymysql.connect(
@@ -69,34 +88,54 @@ class DatabaseManager:
                 connect_timeout=3
             )
             conn.close()
+            mysql_connected = True
             self.is_mysql = True
+            self.active_engine = "mysql"
             print(f"[+] Connected to MySQL database '{Config.MYSQL_DB}' on {Config.MYSQL_HOST}:{Config.MYSQL_PORT} successfully.")
-            self._ensure_mysql_schema()
         except Exception as e:
             self.is_mysql = False
+            self.active_engine = "sqlite"
             self.connection_error = str(e)
+            logger.warning(
+                "MySQL connection unavailable on %s:%s (%s). Activating SQLite fallback (%s).",
+                Config.MYSQL_HOST, Config.MYSQL_PORT, e, Config.SQLITE_PATH
+            )
             print(f"[*] MySQL Connection Status: Not active on {Config.MYSQL_HOST}:{Config.MYSQL_PORT} ({e}).")
             print(f"[*] Activating local storage fallback ({Config.SQLITE_PATH}) for uninterrupted testing.")
             self._init_sqlite()
 
+        if mysql_connected:
+            # Step 3: Initialize/verify MySQL schema separately so schema errors
+            # are reported clearly and never silently trigger a database switch.
+            self._ensure_mysql_schema()
+
     def _ensure_mysql_schema(self):
         """Initializes all MySQL tables from schema.sql and runs incremental migrations."""
+        schema_errors = []
         try:
             schema_file = os.path.join(os.path.dirname(__file__), "schema.sql")
+            if not os.path.exists(schema_file):
+                raise FileNotFoundError(f"Database schema file not found: {schema_file}")
+
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
-                    # 1. Execute schema.sql if tables are absent
-                    if os.path.exists(schema_file):
-                        with open(schema_file, "r", encoding="utf-8") as f:
-                            sql_content = f.read()
-                        statements = [s.strip() for s in sql_content.split(";") if s.strip()]
-                        for stmt in statements:
-                            if stmt.upper().startswith("CREATE DATABASE") or stmt.upper().startswith("USE "):
-                                continue
-                            try:
-                                cur.execute(stmt)
-                            except Exception:
-                                pass
+                    # 1. Execute schema.sql statements cleanly
+                    with open(schema_file, "r", encoding="utf-8") as f:
+                        sql_content = f.read()
+                    raw_statements = sql_content.split(";")
+                    for raw_stmt in raw_statements:
+                        stmt = self._strip_sql_comments(raw_stmt)
+                        if not stmt:
+                            continue
+                        upper_stmt = stmt.upper()
+                        if upper_stmt.startswith("CREATE DATABASE") or upper_stmt.startswith("USE "):
+                            continue
+                        try:
+                            cur.execute(stmt)
+                        except Exception as stmt_err:
+                            err_msg = f"Schema statement failed: {stmt_err} | SQL preview: {stmt[:120]}"
+                            logger.error(err_msg)
+                            schema_errors.append(err_msg)
 
                     # 2. Incremental column and index migrations for existing databases
                     cur.execute("SHOW TABLES LIKE 'users'")
@@ -105,6 +144,26 @@ class DatabaseManager:
                         if not cur.fetchone():
                             cur.execute("ALTER TABLE users ADD COLUMN register_number VARCHAR(100) UNIQUE DEFAULT NULL AFTER email")
                             cur.execute("ALTER TABLE users ADD INDEX idx_user_register_number (register_number)")
+                        cur.execute("SHOW COLUMNS FROM users LIKE 'username'")
+                        if not cur.fetchone():
+                            cur.execute("ALTER TABLE users ADD COLUMN username VARCHAR(100) UNIQUE DEFAULT NULL AFTER email")
+                            cur.execute("ALTER TABLE users ADD INDEX idx_user_username (username)")
+                        cur.execute("SHOW COLUMNS FROM users LIKE 'email_verified'")
+                        if not cur.fetchone():
+                            cur.execute("ALTER TABLE users ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT FALSE AFTER status")
+                            cur.execute("UPDATE users SET email_verified = TRUE WHERE status = 'approved' OR role = 'admin'")
+                        for col_name, col_def in (
+                            ("otp_hash", "VARCHAR(255) NULL"),
+                            ("otp_expiry", "DATETIME NULL"),
+                            ("otp_attempt_count", "INT NOT NULL DEFAULT 0"),
+                            ("otp_last_sent_at", "DATETIME NULL"),
+                            ("rejection_reason", "TEXT NULL"),
+                            ("password_reset_token_hash", "VARCHAR(255) NULL"),
+                            ("password_reset_expiry", "DATETIME NULL"),
+                        ):
+                            cur.execute("SHOW COLUMNS FROM users LIKE %s", (col_name,))
+                            if not cur.fetchone():
+                                cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
 
                     cur.execute("SHOW TABLES LIKE 'projects'")
                     if cur.fetchone():
@@ -125,14 +184,20 @@ class DatabaseManager:
 
                     cur.execute("SHOW TABLES LIKE 'team_members'")
                     if cur.fetchone():
-                        try:
-                            cur.execute("ALTER TABLE team_members MODIFY COLUMN role VARCHAR(100) NOT NULL DEFAULT 'Member'")
-                        except Exception:
-                            pass
+                        cur.execute("ALTER TABLE team_members MODIFY COLUMN role VARCHAR(100) NOT NULL DEFAULT 'Member'")
+
+                if schema_errors:
+                    conn.rollback()
+                    raise RuntimeError(
+                        f"MySQL schema initialization encountered {len(schema_errors)} error(s): {schema_errors[0]}"
+                    )
                 conn.commit()
+                self.schema_error = None
                 print("[+] MySQL database schema verified and synchronized.")
         except Exception as e:
-            print(f"[*] MySQL schema check warning: {e}")
+            self.schema_error = str(e)
+            logger.error("MySQL schema initialization failed: %s", e)
+            raise RuntimeError(f"MySQL schema initialization failed. Check database permissions and schema.sql. Details: {e}") from e
 
     def _init_sqlite(self):
         conn = sqlite3.connect(Config.SQLITE_PATH)
@@ -144,10 +209,19 @@ class DatabaseManager:
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             email TEXT NOT NULL UNIQUE,
+            username TEXT UNIQUE,
             register_number TEXT UNIQUE,
             password_hash TEXT NOT NULL,
             role TEXT CHECK(role IN ('student', 'admin')) NOT NULL DEFAULT 'student',
             status TEXT CHECK(status IN ('pending', 'approved', 'rejected')) NOT NULL DEFAULT 'pending',
+            email_verified INTEGER NOT NULL DEFAULT 0,
+            otp_hash TEXT NULL,
+            otp_expiry DATETIME NULL,
+            otp_attempt_count INTEGER NOT NULL DEFAULT 0,
+            otp_last_sent_at DATETIME NULL,
+            rejection_reason TEXT NULL,
+            password_reset_token_hash TEXT NULL,
+            password_reset_expiry DATETIME NULL,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         );
@@ -308,42 +382,50 @@ class DatabaseManager:
             FOREIGN KEY (matched_project_id) REFERENCES projects(id) ON DELETE SET NULL
         );
         """)
-        # Ensure updated_at exists on users
+        # Safe incremental column migrations on users (checked via PRAGMA table_info)
         try:
-            cur.execute("ALTER TABLE users ADD COLUMN updated_at DATETIME")
-        except Exception:
-            pass
-        # Ensure register_number exists on users
-        try:
-            cur.execute("ALTER TABLE users ADD COLUMN register_number TEXT")
+            cur.execute("PRAGMA table_info(users)")
+            user_cols = [c[1] for c in cur.fetchall()]
+            if "updated_at" not in user_cols:
+                cur.execute("ALTER TABLE users ADD COLUMN updated_at DATETIME")
+            if "register_number" not in user_cols:
+                cur.execute("ALTER TABLE users ADD COLUMN register_number TEXT")
             cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_register_number ON users(register_number)")
-        except Exception:
-            pass
+            if "username" not in user_cols:
+                cur.execute("ALTER TABLE users ADD COLUMN username TEXT")
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(LOWER(username)) WHERE username IS NOT NULL")
+            if "email_verified" not in user_cols:
+                cur.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0")
+                cur.execute("UPDATE users SET email_verified = 1 WHERE status = 'approved' OR role = 'admin'")
+            for col_name, col_def in (
+                ("otp_hash", "TEXT NULL"),
+                ("otp_expiry", "DATETIME NULL"),
+                ("otp_attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("otp_last_sent_at", "DATETIME NULL"),
+                ("rejection_reason", "TEXT NULL"),
+                ("password_reset_token_hash", "TEXT NULL"),
+                ("password_reset_expiry", "DATETIME NULL"),
+            ):
+                if col_name not in user_cols:
+                    cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
 
-        # Ensure is_published exists on projects
-        try:
+            # Ensure is_published & published_at exist on projects
             cur.execute("PRAGMA table_info(projects)")
-            cols = [c[1] for c in cur.fetchall()]
-            if "is_published" not in cols:
+            project_cols = [c[1] for c in cur.fetchall()]
+            if "is_published" not in project_cols:
                 cur.execute("ALTER TABLE projects ADD COLUMN is_published INTEGER NOT NULL DEFAULT 0")
-            if "published_at" not in cols:
+            if "published_at" not in project_cols:
                 cur.execute("ALTER TABLE projects ADD COLUMN published_at DATETIME NULL")
-        except Exception:
-            pass
 
-        # Ensure priority & deadline exist on tasks
-        try:
+            # Ensure priority & deadline exist on tasks
             cur.execute("PRAGMA table_info(tasks)")
-            cols = [c[1] for c in cur.fetchall()]
-            if "priority" not in cols:
+            task_cols = [c[1] for c in cur.fetchall()]
+            if "priority" not in task_cols:
                 cur.execute("ALTER TABLE tasks ADD COLUMN priority TEXT NOT NULL DEFAULT 'medium'")
-            if "deadline" not in cols:
+            if "deadline" not in task_cols:
                 cur.execute("ALTER TABLE tasks ADD COLUMN deadline DATE NULL")
-        except Exception:
-            pass
 
-        # Migrate team_members to remove CHECK constraint on role if present
-        try:
+            # Migrate team_members to remove CHECK constraint on role if present
             cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='team_members'")
             row = cur.fetchone()
             if row and ("CHECK(role IN" in row[0] or "CHECK (role IN" in row[0]):
@@ -364,10 +446,16 @@ class DatabaseManager:
                 cur.execute("DROP TABLE team_members;")
                 cur.execute("ALTER TABLE team_members_new RENAME TO team_members;")
                 cur.execute("PRAGMA foreign_keys = ON;")
+
+            conn.commit()
+            self.schema_error = None
         except Exception as e:
-            print(f"[*] SQLite team_members migration note: {e}")
-        conn.commit()
-        conn.close()
+            conn.rollback()
+            self.schema_error = str(e)
+            logger.error("SQLite schema initialization/migration failed: %s", e)
+            raise RuntimeError(f"SQLite schema initialization failed: {e}") from e
+        finally:
+            conn.close()
 
     def get_connection(self):
         if self.is_mysql:
@@ -381,9 +469,10 @@ class DatabaseManager:
                 autocommit=False
             )
         else:
-            conn = sqlite3.connect(Config.SQLITE_PATH)
+            conn = sqlite3.connect(Config.SQLITE_PATH, timeout=10.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 10000;")
             return conn
 
     def _adapt_query(self, sql):
@@ -452,20 +541,42 @@ class DatabaseManager:
     @contextmanager
     def transaction(self):
         """Context manager for atomic multi-statement database transactions."""
-        conn = self.get_connection()
-        try:
-            if self.is_mysql:
+        if self.is_mysql:
+            conn = self.get_connection()
+            try:
                 with conn.cursor() as cur:
                     yield TransactionContext(cur, self.is_mysql, self._adapt_query)
                 conn.commit()
-            else:
-                cur = conn.cursor()
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise e
+            finally:
+                conn.close()
+        else:
+            # Use isolation_level=None with BEGIN IMMEDIATE so concurrent writers
+            # serialize atomically (prevents race conditions such as team capacity overflow).
+            conn = sqlite3.connect(Config.SQLITE_PATH, timeout=10.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 10000;")
+            cur = conn.cursor()
+            started = False
+            try:
+                cur.execute("BEGIN IMMEDIATE")
+                started = True
                 yield TransactionContext(cur, self.is_mysql, self._adapt_query)
-                conn.commit()
-        except Exception as e:
-            conn.rollback()
-            raise e
-        finally:
-            conn.close()
+                cur.execute("COMMIT")
+            except Exception as e:
+                if started:
+                    try:
+                        cur.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise e
+            finally:
+                conn.close()
 
 db = DatabaseManager()
