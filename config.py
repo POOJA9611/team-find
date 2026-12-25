@@ -40,6 +40,10 @@ class Config:
     SECRET_KEY = _load_secret_key()
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_SECURE = (
+        os.getenv("SESSION_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes", "on")
+        or (os.getenv("FLASK_ENV") or os.getenv("APP_ENV") or "").strip().lower() in ("production", "prod")
+    )
 
     # MySQL Configuration
     MYSQL_HOST = os.getenv("MYSQL_HOST", "localhost")

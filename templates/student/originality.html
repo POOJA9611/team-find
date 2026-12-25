@@ -374,19 +374,27 @@
 
   {% endif %}
 
-  <!-- 6. SECTION: Recent Originality Checks History (Section 13) -->
-  {% if recent_checks %}
-    <div class="card">
-      <div style="margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--color-border);">
-        <h3 style="margin: 0; font-size: 15px;">Your Recent Originality Check Reports</h3>
+  <!-- 6. SECTION: Originality Check History (Auditable Student History) -->
+  <div class="card" id="originality-history">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--color-border);">
+      <div>
+        <h3 style="margin: 0; font-size: 16px;">Originality Check History</h3>
+        <span style="font-size: 12px; color: var(--color-text-secondary);">
+          Your previous originality checks stored for reference (only visible to you)
+        </span>
       </div>
+      <span class="badge badge-gray">{{ recent_checks|length }} Check{{ 's' if recent_checks|length != 1 else '' }}</span>
+    </div>
 
-      <div class="table-responsive">
+    {% if recent_checks %}
+      <div class="table-responsive" style="max-height: 420px; overflow-y: auto;">
         <table class="table">
           <thead>
             <tr>
               <th>Submitted Idea Title</th>
+              <th>Closest Similar Project</th>
               <th>College Match</th>
+              <th>Category</th>
               <th>External Match</th>
               <th>Checked On</th>
               <th style="text-align: right;">Action</th>
@@ -396,9 +404,27 @@
             {% for rc in recent_checks %}
               <tr>
                 <td><strong>{{ rc.submitted_title }}</strong></td>
+                <td style="font-size: 12px;">
+                  {% if rc.closest_project_title %}
+                    {% if rc.closest_project_id %}
+                      <a href="{{ url_for('view_project_details', project_id=rc.closest_project_id) }}" style="color: var(--color-primary); text-decoration: none; font-weight: 600;">
+                        {{ rc.closest_project_title }}
+                      </a>
+                    {% else %}
+                      {{ rc.closest_project_title }}
+                    {% endif %}
+                  {% else %}
+                    <span style="color: var(--color-text-secondary); font-style: italic;">No college match</span>
+                  {% endif %}
+                </td>
                 <td>
                   <span class="badge {% if rc.highest_college_similarity >= 70 %}badge-danger{% elif rc.highest_college_similarity >= 40 %}badge-warning{% else %}badge-success{% endif %}">
                     {{ rc.highest_college_similarity }}%
+                  </span>
+                </td>
+                <td>
+                  <span class="badge {% if rc.similarity_category == 'High Similarity' %}badge-danger{% elif rc.similarity_category == 'Moderate Similarity' %}badge-warning{% else %}badge-success{% endif %}" style="font-size: 11px;">
+                    {{ rc.similarity_category or 'Low Similarity' }}
                   </span>
                 </td>
                 <td>
@@ -406,7 +432,7 @@
                     {{ rc.highest_external_similarity }}%
                   </span>
                 </td>
-                <td style="font-size: 11.5px; color: var(--color-text-secondary);">
+                <td style="font-size: 11.5px; color: var(--color-text-secondary); white-space: nowrap;">
                   {{ rc.checked_at }}
                 </td>
                 <td style="text-align: right;">
@@ -419,8 +445,13 @@
           </tbody>
         </table>
       </div>
-    </div>
-  {% endif %}
+    {% else %}
+      <div class="empty-state" style="padding: 24px 12px;">
+        <h4>No originality checks recorded yet</h4>
+        <p>Submit a project title and concept above to check for similar projects. Every check will be saved here for future review.</p>
+      </div>
+    {% endif %}
+  </div>
 
 </div>
 

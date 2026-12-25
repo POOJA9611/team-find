@@ -17,7 +17,12 @@
         </div>
         <h1 style="color: #fff; margin: 0 0 4px 0;">{{ project.title }}</h1>
         <p style="color: rgba(255, 255, 255, 0.85); font-size: 13px; margin: 0;">
-          Managed by {{ project.owner_name }} &bull; {{ members|length }} Active Members
+          Managed by {{ project.owner_name }} &bull; {{ members|length }} / {{ project.max_members }} Active Members
+          {% if is_full is defined and is_full %}
+            &bull; Team Full
+          {% elif available_slots is defined %}
+            &bull; {{ available_slots }} open slot{{ 's' if available_slots != 1 else '' }}
+          {% endif %}
         </p>
       </div>
 
@@ -38,9 +43,14 @@
 
     <!-- Overall Progress Metric Bar -->
     <div style="background: rgba(255, 255, 255, 0.12); padding: 14px 18px; border-radius: var(--radius-md); border: 1px solid rgba(255, 255, 255, 0.2);">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 12px; font-weight: 700;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 12px; font-weight: 700; flex-wrap: wrap; gap: 8px;">
         <span>Task Completion Progress</span>
-        <span>{{ completed_tasks }} of {{ total_tasks }} Tasks Completed ({{ progress_pct }}%)</span>
+        <span>
+          {{ completed_tasks }} of {{ total_tasks }} Tasks Completed ({{ progress_pct }}%)
+          {% if todo_tasks is defined and in_progress_tasks is defined %}
+            &bull; To Do: {{ todo_tasks }} &bull; In Progress: {{ in_progress_tasks }} &bull; Completed: {{ completed_tasks }}
+          {% endif %}
+        </span>
       </div>
       <div class="progress-track" style="background-color: rgba(255, 255, 255, 0.25);">
         <div class="progress-fill" style="width: {{ progress_pct }}%; background-color: #6EE7B7;"></div>
@@ -85,8 +95,8 @@
                   {{ m.department }} &bull; Semester {{ m.semester }}
                 </div>
               </div>
-              <span class="badge {% if m.role == 'owner' %}badge-primary{% else %}badge-gray{% endif %}">
-                {{ m.role|capitalize }}
+              <span class="badge {% if m.student_id == project.owner_id or m.role == 'owner' %}badge-primary{% else %}badge-gray{% endif %}">
+                {{ m.role|capitalize }}{% if m.student_id == project.owner_id and m.role|lower != 'owner' and 'lead' not in m.role|lower %} (Lead){% endif %}
               </span>
             </div>
           {% endfor %}
@@ -169,11 +179,14 @@
               <div style="padding: 12px 14px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: #fff;">
                 <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 6px;">
                   <div>
-                    <div style="display: flex; align-items: center; gap: 8px;">
+                    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
                       <strong>{{ t.title }}</strong>
                       <span class="badge {% if t.priority == 'high' %}badge-danger{% elif t.priority == 'low' %}badge-gray{% else %}badge-warning{% endif %}" style="font-size: 10px; padding: 2px 6px;">
                         {{ t.priority|capitalize }}
                       </span>
+                      {% if t.assigned_to == session.get('user_id') %}
+                        <span class="badge badge-primary" style="font-size: 10px; padding: 2px 6px;">Your Task</span>
+                      {% endif %}
                     </div>
                     <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">
                       Assigned to: <strong>{{ t.assignee_name or 'Unassigned' }}</strong>
@@ -210,7 +223,11 @@
           </div>
         {% else %}
           <div class="empty-state" style="padding: 24px 10px;">
-            <p>No tasks created yet. Add team tasks using the form above!</p>
+            {% if is_owner %}
+              <p>No tasks created yet. Add team tasks using the form above!</p>
+            {% else %}
+              <p>No tasks have been created yet. Your project lead can create and assign tasks here.</p>
+            {% endif %}
           </div>
         {% endif %}
       </div>

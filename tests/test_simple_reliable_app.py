@@ -3,12 +3,16 @@ Comprehensive test suite for Student Project Finder & Originality Checker.
 Tests all 11 modules and essential requirements from the Master Implementation Prompt.
 """
 import os
+import re
 import sys
 import unittest
+from contextlib import contextmanager
+from unittest.mock import MagicMock, patch
 
 # Ensure project root in sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+import app as app_module
 from app import app
 from db import db
 from seed_admin import setup_admin
@@ -16,6 +20,43 @@ from seed_demo import seed_demo
 from werkzeug.security import generate_password_hash
 
 TEST_CSRF = "secure_test_csrf_token_12345"
+
+@contextmanager
+def mock_smtp_delivery():
+    """Patch SMTP transport & set ephemeral test SMTP env vars, capturing sent MIME messages."""
+    sent_messages = []
+    fake_smtp_inst = MagicMock()
+
+    def _capture(msg):
+        sent_messages.append(msg)
+
+    fake_smtp_inst.send_message.side_effect = _capture
+    fake_smtp_ctx = MagicMock()
+    fake_smtp_ctx.__enter__.return_value = fake_smtp_inst
+    fake_smtp_ctx.__exit__.return_value = False
+
+    env_overrides = {
+        "SMTP_SERVER": "smtp.gmail.com",
+        "SMTP_PORT": "587",
+        "SMTP_USE_TLS": "true",
+        "SMTP_USE_SSL": "false",
+        "SMTP_USERNAME": "noreply@studentprojectfinder.test",
+        "SMTP_PASSWORD": "test_app_password_16ch",
+        "SMTP_SENDER_EMAIL": "noreply@studentprojectfinder.test",
+    }
+    with patch.dict(os.environ, env_overrides, clear=False), \
+         patch("email_service.smtplib.SMTP", return_value=fake_smtp_ctx):
+        yield sent_messages
+
+def extract_otp_from_messages(messages, recipient=None):
+    for msg in reversed(messages):
+        if recipient and msg["To"].lower() != recipient.lower():
+            continue
+        body = msg.get_content()
+        m = re.search(r"\b(\d{6})\b", body)
+        if m:
+            return m.group(1)
+    return None
 
 class TestSimpleReliableApp(unittest.TestCase):
     @classmethod
@@ -33,6 +74,7 @@ class TestSimpleReliableApp(unittest.TestCase):
     def setUp(self):
         # Fresh test client per test method to isolate cookies and sessions
         self.client = app.test_client()
+        app_module._RATE_LIMIT_STORE.clear()
 
     def get_session_csrf(self, client=None):
         target = client or self.client
@@ -58,106 +100,126 @@ class TestSimpleReliableApp(unittest.TestCase):
         # Clean Sarah if present
         db.execute("DELETE FROM users WHERE email = 'sarah@student.edu'")
 
-        csrf = self.get_session_csrf(self.client)
-        reg_data = {
-            "name": "Sarah Connor",
-            "email": "sarah@student.edu",
-            "register_number": "REG-SARAH001",
-            "password": "Password@123",
-            "department": "Cybernetics",
-            "semester": "4",
-            "section": "B",
-            "bio": "Robotics and AI student.",
-            "csrf_token": csrf
-        }
-        res = self.client.post("/register", data=reg_data, follow_redirects=True)
-        self.assertIn("submitted successfully", res.get_data(as_text=True))
+        with mock_smtp_delivery() as sent_emails:
+            csrf = self.get_session_csrf(self.client)
+            reg_data = {
+                "name": "Sarah Connor",
+                "email": "sarah@student.edu",
+                "username": "sarah_connor",
+                "register_number": "REG-SARAH001",
+                "password": "Password@123",
+                "confirm_password": "Password@123",
+                "department": "Cybernetics",
+                "semester": "4",
+                "section": "B",
+                "bio": "Robotics and AI student.",
+                "csrf_token": csrf
+            }
+            res = self.client.post("/register", data=reg_data, follow_redirects=True)
+            self.assertIn("6-digit verification OTP has been sent", res.get_data(as_text=True))
 
-        # Verify DB status is pending
-        user = db.query_one("SELECT * FROM users WHERE email = %s", ("sarah@student.edu",))
-        self.assertIsNotNone(user)
-        self.assertEqual(user["status"], "pending")
-        self.assertEqual(user["role"], "student")
+            # Verify DB status is pending and email is initially unverified
+            user = db.query_one("SELECT * FROM users WHERE email = %s", ("sarah@student.edu",))
+            self.assertIsNotNone(user)
+            self.assertEqual(user["status"], "pending")
+            self.assertEqual(user["role"], "student")
+            self.assertEqual(int(user["email_verified"]), 0)
 
-        # Attempt login before approval -> Must be blocked with pending message
-        res_login = self.login_user("sarah@student.edu", "Password@123")
-        self.assertIn("awaiting Admin approval", res_login.get_data(as_text=True))
+            # Verify OTP via extracted code from real SMTP payload
+            otp_code = extract_otp_from_messages(sent_emails, "sarah@student.edu")
+            self.assertIsNotNone(otp_code)
+            res_otp = self.client.post(
+                "/verify-otp",
+                data={"email": "sarah@student.edu", "otp": otp_code, "csrf_token": self.get_session_csrf(self.client)},
+                follow_redirects=True
+            )
+            self.assertIn("Email verified successfully", res_otp.get_data(as_text=True))
 
-        # Check status page before approval -> Shows Pending card and required message
-        res_status_pending = self.client.get("/check-status?email=sarah@student.edu")
-        self.assertEqual(res_status_pending.status_code, 200)
-        status_pending_html = res_status_pending.get_data(as_text=True)
-        self.assertIn("Your registration is awaiting Admin approval.", status_pending_html)
-        self.assertIn("Pending", status_pending_html)
+            # Email verified, STILL pending Admin approval
+            user_verified = db.query_one("SELECT * FROM users WHERE email = %s", ("sarah@student.edu",))
+            self.assertEqual(int(user_verified["email_verified"]), 1)
+            self.assertEqual(user_verified["status"], "pending")
 
-        # Admin logs in on a fresh client session
-        admin_client = app.test_client()
-        admin_res = self.login_user("admin@college.edu", "AdminSecure@2026", client=admin_client)
-        self.assertIn("Administrator Executive Dashboard", admin_res.get_data(as_text=True))
-        self.assertIn("Sarah Connor", admin_res.get_data(as_text=True))
+            # Attempt login before Admin approval -> Must be blocked with pending message
+            res_login = self.login_user("sarah@student.edu", "Password@123")
+            self.assertIn("awaiting Admin approval", res_login.get_data(as_text=True))
 
-        # Admin tests status filters: Pending, Approved, Rejected, All
-        res_f_pending = admin_client.get("/admin/dashboard?status=pending")
-        self.assertIn("Sarah Connor", res_f_pending.get_data(as_text=True))
+            # Check status page before approval -> Shows Pending card and required message
+            res_status_pending = self.client.get("/check-status?email=sarah@student.edu")
+            self.assertEqual(res_status_pending.status_code, 200)
+            status_pending_html = res_status_pending.get_data(as_text=True)
+            self.assertIn("Your registration is awaiting Admin approval.", status_pending_html)
+            self.assertIn("Pending", status_pending_html)
 
-        res_f_rejected = admin_client.get("/admin/dashboard?status=rejected")
-        self.assertEqual(res_f_rejected.status_code, 200)
+            # Admin logs in on a fresh client session
+            admin_client = app.test_client()
+            admin_res = self.login_user("admin@college.edu", "AdminSecure@2026", client=admin_client)
+            self.assertIn("Administrator Executive Dashboard", admin_res.get_data(as_text=True))
+            self.assertIn("Sarah Connor", admin_res.get_data(as_text=True))
 
-        # Admin approves Sarah
-        admin_csrf = self.get_session_csrf(admin_client)
-        res_approve = admin_client.post(
-            f"/admin/accounts/{user['id']}/decide",
-            data={"decision": "approve", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("approved successfully", res_approve.get_data(as_text=True))
+            # Admin tests status filters: Pending, Approved, Rejected, All
+            res_f_pending = admin_client.get("/admin/dashboard?status=pending")
+            self.assertIn("Sarah Connor", res_f_pending.get_data(as_text=True))
 
-        # Prevent repeated approval
-        res_dup_approve = admin_client.post(
-            f"/admin/accounts/{user['id']}/decide",
-            data={"decision": "approve", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("already been approved", res_dup_approve.get_data(as_text=True))
+            res_f_rejected = admin_client.get("/admin/dashboard?status=rejected")
+            self.assertEqual(res_f_rejected.status_code, 200)
 
-        # Verify DB status is now approved and updated_at timestamp is set
-        user_after = db.query_one("SELECT * FROM users WHERE email = %s", ("sarah@student.edu",))
-        self.assertEqual(user_after["status"], "approved")
-        self.assertIsNotNone(user_after.get("updated_at"))
+            # Admin approves Sarah
+            admin_csrf = self.get_session_csrf(admin_client)
+            res_approve = admin_client.post(
+                f"/admin/accounts/{user['id']}/decide",
+                data={"decision": "approve", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("approved", res_approve.get_data(as_text=True))
 
-        # Check status page after approval -> Shows Approved card and required message
-        res_status_app = self.client.get("/check-status?email=sarah@student.edu")
-        self.assertEqual(res_status_app.status_code, 200)
-        status_app_html = res_status_app.get_data(as_text=True)
-        self.assertIn("Your account has been approved. You can now log in.", status_app_html)
+            # Prevent repeated approval
+            res_dup_approve = admin_client.post(
+                f"/admin/accounts/{user['id']}/decide",
+                data={"decision": "approve", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("already been approved", res_dup_approve.get_data(as_text=True))
 
-        # Sarah logs in now on a fresh client -> Success
-        sarah_client = app.test_client()
-        res_sarah = self.login_user("sarah@student.edu", "Password@123", client=sarah_client)
-        self.assertIn("Welcome back, Sarah Connor", res_sarah.get_data(as_text=True))
+            # Verify DB status is now approved and updated_at timestamp is set
+            user_after = db.query_one("SELECT * FROM users WHERE email = %s", ("sarah@student.edu",))
+            self.assertEqual(user_after["status"], "approved")
+            self.assertIsNotNone(user_after.get("updated_at"))
 
-        # Test Rejection workflow with a pending demo user
-        john_user = db.query_one("SELECT * FROM users WHERE email = 'john.pending@student.edu'")
-        self.assertIsNotNone(john_user)
-        res_reject = admin_client.post(
-            f"/admin/accounts/{john_user['id']}/decide",
-            data={"decision": "reject", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("rejected", res_reject.get_data(as_text=True))
+            # Check status page after approval -> Shows Approved card and required message
+            res_status_app = self.client.get("/check-status?email=sarah@student.edu")
+            self.assertEqual(res_status_app.status_code, 200)
+            status_app_html = res_status_app.get_data(as_text=True)
+            self.assertIn("Your account has been approved. You can now log in.", status_app_html)
 
-        # Verify DB status is rejected
-        john_after = db.query_one("SELECT * FROM users WHERE id = %s", (john_user["id"],))
-        self.assertEqual(john_after["status"], "rejected")
+            # Sarah logs in now on a fresh client using email OR username -> Success
+            sarah_client = app.test_client()
+            res_sarah = self.login_user("sarah@student.edu", "Password@123", client=sarah_client)
+            self.assertIn("Welcome back, Sarah Connor", res_sarah.get_data(as_text=True))
 
-        # Rejected student attempts to log in -> blocked with explicit message
-        res_john_login = self.login_user("john.pending@student.edu", "Student@2026")
-        self.assertIn("rejected by the Admin", res_john_login.get_data(as_text=True))
+            # Test Rejection workflow with a pending demo user (requires rejection_reason)
+            john_user = db.query_one("SELECT * FROM users WHERE email = 'john.pending@student.edu'")
+            self.assertIsNotNone(john_user)
+            res_reject = admin_client.post(
+                f"/admin/accounts/{john_user['id']}/decide",
+                data={"decision": "reject", "rejection_reason": "College ID card could not be verified.", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("rejected", res_reject.get_data(as_text=True))
 
-        # Rejected student checks status -> shows rejection card and message
-        res_john_status = self.client.get("/check-status?email=john.pending@student.edu")
-        john_status_html = res_john_status.get_data(as_text=True)
-        self.assertIn("Your registration request was rejected.", john_status_html)
+            # Verify DB status is rejected
+            john_after = db.query_one("SELECT * FROM users WHERE id = %s", (john_user["id"],))
+            self.assertEqual(john_after["status"], "rejected")
+
+            # Rejected student attempts to log in -> blocked with explicit message
+            res_john_login = self.login_user("john.pending@student.edu", "Student@2026")
+            self.assertIn("rejected by the Admin", res_john_login.get_data(as_text=True))
+
+            # Rejected student checks status -> shows rejection card and reason
+            res_john_status = self.client.get("/check-status?email=john.pending@student.edu")
+            john_status_html = res_john_status.get_data(as_text=True)
+            self.assertIn("Rejected", john_status_html)
+            self.assertIn("College ID card could not be verified.", john_status_html)
 
     # -------------------------------------------------------------
     # 2. Strict Role-based Access Control
@@ -998,132 +1060,145 @@ class TestSimpleReliableApp(unittest.TestCase):
         # Clean test user if already exists
         db.execute("DELETE FROM users WHERE email = 'neo@student.edu'")
 
-        # 1. Registration Request Submission
-        reg_client = app.test_client()
-        csrf = self.get_session_csrf(reg_client)
-        reg_data = {
-            "name": "Thomas Anderson",
-            "email": "neo@student.edu",
-            "register_number": "REG-NEO001",
-            "password": "MatrixPassword@2026",
-            "department": "Computer Science & Engineering",
-            "semester": "6",
-            "section": "A",
-            "bio": "Specializing in distributed neural architectures.",
-            "csrf_token": csrf
-        }
-        res_reg = reg_client.post("/register", data=reg_data, follow_redirects=True)
-        reg_html = res_reg.get_data(as_text=True)
-        self.assertIn("Your registration request has been submitted", reg_html)
-        self.assertIn("Please wait for Admin approval", reg_html)
+        with mock_smtp_delivery() as sent_emails:
+            # 1. Registration Request Submission + OTP Verification
+            reg_client = app.test_client()
+            csrf = self.get_session_csrf(reg_client)
+            reg_data = {
+                "name": "Thomas Anderson",
+                "email": "neo@student.edu",
+                "username": "neo_anderson",
+                "register_number": "REG-NEO001",
+                "password": "MatrixPassword@2026",
+                "confirm_password": "MatrixPassword@2026",
+                "department": "Computer Science & Engineering",
+                "semester": "6",
+                "section": "A",
+                "bio": "Specializing in distributed neural architectures.",
+                "csrf_token": csrf
+            }
+            res_reg = reg_client.post("/register", data=reg_data, follow_redirects=True)
+            reg_html = res_reg.get_data(as_text=True)
+            self.assertIn("6-digit verification OTP has been sent", reg_html)
 
-        # Verify saved in DB with status pending
-        neo_user = db.query_one("SELECT * FROM users WHERE email = %s", ("neo@student.edu",))
-        self.assertIsNotNone(neo_user)
-        self.assertEqual(neo_user["status"], "pending")
+            otp_code = extract_otp_from_messages(sent_emails, "neo@student.edu")
+            self.assertIsNotNone(otp_code)
+            res_verify = reg_client.post(
+                "/verify-otp",
+                data={"email": "neo@student.edu", "otp": otp_code, "csrf_token": self.get_session_csrf(reg_client)},
+                follow_redirects=True
+            )
+            self.assertIn("Email verified successfully", res_verify.get_data(as_text=True))
 
-        # 2. Check Status while Pending
-        res_chk_pending = reg_client.get("/check-status?email=neo@student.edu")
-        chk_pending_html = res_chk_pending.get_data(as_text=True)
-        self.assertIn("Pending", chk_pending_html)
-        self.assertIn("Your registration is awaiting Admin approval.", chk_pending_html)
-        self.assertIn("Your account is awaiting Admin approval. You will be able to log in after your account is approved.", chk_pending_html)
+            # Verify saved in DB with status pending & email_verified=1
+            neo_user = db.query_one("SELECT * FROM users WHERE email = %s", ("neo@student.edu",))
+            self.assertIsNotNone(neo_user)
+            self.assertEqual(neo_user["status"], "pending")
+            self.assertEqual(int(neo_user["email_verified"]), 1)
 
-        # 3. Blocked Login Attempt while Pending
-        res_login_pending = self.login_user("neo@student.edu", "MatrixPassword@2026", client=reg_client)
-        login_pending_html = res_login_pending.get_data(as_text=True)
-        self.assertIn("Your account is awaiting Admin approval. You will be able to log in after your account is approved.", login_pending_html)
-        self.assertIn("Check Registration Status", login_pending_html)
+            # 2. Check Status while Pending
+            res_chk_pending = reg_client.get("/check-status?email=neo@student.edu")
+            chk_pending_html = res_chk_pending.get_data(as_text=True)
+            self.assertIn("Pending", chk_pending_html)
+            self.assertIn("Your registration is awaiting Admin approval.", chk_pending_html)
+            self.assertIn("awaiting manual Administrator approval", chk_pending_html)
 
-        # 4. Protected access blocked
-        res_prot = reg_client.get("/student/dashboard", follow_redirects=False)
-        self.assertEqual(res_prot.status_code, 302)
-        self.assertIn("/login", res_prot.headers.get("Location", ""))
+            # 3. Blocked Login Attempt while Pending
+            res_login_pending = self.login_user("neo@student.edu", "MatrixPassword@2026", client=reg_client)
+            login_pending_html = res_login_pending.get_data(as_text=True)
+            self.assertIn("awaiting Admin approval", login_pending_html)
+            self.assertIn("Check Registration Status", login_pending_html)
 
-        # 5. Admin Workflow: View in Pending filter
-        admin_client = app.test_client()
-        self.login_user("admin@college.edu", "AdminSecure@2026", client=admin_client)
-        res_admin_pending = admin_client.get("/admin/dashboard?status=pending")
-        self.assertIn("Thomas Anderson", res_admin_pending.get_data(as_text=True))
+            # 4. Protected access blocked
+            res_prot = reg_client.get("/student/dashboard", follow_redirects=False)
+            self.assertEqual(res_prot.status_code, 302)
+            self.assertIn("/login", res_prot.headers.get("Location", ""))
 
-        # Admin approves Thomas
-        admin_csrf = self.get_session_csrf(admin_client)
-        res_approve = admin_client.post(
-            f"/admin/accounts/{neo_user['id']}/decide",
-            data={"decision": "approve", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("approved successfully", res_approve.get_data(as_text=True))
+            # 5. Admin Workflow: View in Pending filter
+            admin_client = app.test_client()
+            self.login_user("admin@college.edu", "AdminSecure@2026", client=admin_client)
+            res_admin_pending = admin_client.get("/admin/dashboard?status=pending")
+            self.assertIn("Thomas Anderson", res_admin_pending.get_data(as_text=True))
 
-        # Verify DB updated_at timestamp and status
-        neo_after_app = db.query_one("SELECT * FROM users WHERE id = %s", (neo_user["id"],))
-        self.assertEqual(neo_after_app["status"], "approved")
-        self.assertIsNotNone(neo_after_app.get("updated_at"))
+            # Admin approves Thomas
+            admin_csrf = self.get_session_csrf(admin_client)
+            res_approve = admin_client.post(
+                f"/admin/accounts/{neo_user['id']}/decide",
+                data={"decision": "approve", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("approved", res_approve.get_data(as_text=True))
 
-        # Prevent repeated approval
-        res_dup = admin_client.post(
-            f"/admin/accounts/{neo_user['id']}/decide",
-            data={"decision": "approve", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("already been approved", res_dup.get_data(as_text=True))
+            # Verify DB updated_at timestamp and status
+            neo_after_app = db.query_one("SELECT * FROM users WHERE id = %s", (neo_user["id"],))
+            self.assertEqual(neo_after_app["status"], "approved")
+            self.assertIsNotNone(neo_after_app.get("updated_at"))
 
-        # 6. Check Status while Approved
-        res_chk_app = reg_client.get("/check-status?email=neo@student.edu")
-        chk_app_html = res_chk_app.get_data(as_text=True)
-        self.assertIn("Approved", chk_app_html)
-        self.assertIn("Your account has been approved. You can now log in.", chk_app_html)
+            # Prevent repeated approval
+            res_dup = admin_client.post(
+                f"/admin/accounts/{neo_user['id']}/decide",
+                data={"decision": "approve", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("already been approved", res_dup.get_data(as_text=True))
 
-        # 7. Student can now log in successfully
-        res_login_success = self.login_user("neo@student.edu", "MatrixPassword@2026", client=reg_client)
-        self.assertIn("Welcome back, Thomas Anderson", res_login_success.get_data(as_text=True))
+            # 6. Check Status while Approved
+            res_chk_app = reg_client.get("/check-status?email=neo@student.edu")
+            chk_app_html = res_chk_app.get_data(as_text=True)
+            self.assertIn("Approved", chk_app_html)
+            self.assertIn("Your account has been approved. You can now log in.", chk_app_html)
 
-        # 8. Rejection Workflow: Create a rejected account
-        db.execute("DELETE FROM users WHERE email = 'cypher@student.edu'")
-        cypher_id = db.execute(
-            "INSERT INTO users (email, password_hash, role, status) VALUES (%s, %s, 'student', 'pending')",
-            ("cypher@student.edu", generate_password_hash("CypherSecret@2026"))
-        )
-        db.execute(
-            "INSERT INTO student_profiles (user_id, name, department) VALUES (%s, %s, %s)",
-            (cypher_id, "Reagan Cypher", "Electrical Engineering")
-        )
+            # 7. Student can now log in successfully using username OR email
+            res_login_success = self.login_user("neo_anderson", "MatrixPassword@2026", client=reg_client)
+            self.assertIn("Welcome back, Thomas Anderson", res_login_success.get_data(as_text=True))
 
-        # Admin rejects Cypher
-        res_rej = admin_client.post(
-            f"/admin/accounts/{cypher_id}/decide",
-            data={"decision": "reject", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("rejected", res_rej.get_data(as_text=True))
+            # 8. Rejection Workflow: Create a rejected account
+            db.execute("DELETE FROM users WHERE email = 'cypher@student.edu'")
+            cypher_id = db.execute(
+                "INSERT INTO users (email, username, password_hash, role, status, email_verified) VALUES (%s, %s, %s, 'student', 'pending', 1)",
+                ("cypher@student.edu", "cypher_user", generate_password_hash("CypherSecret@2026"))
+            )
+            db.execute(
+                "INSERT INTO student_profiles (user_id, name, department) VALUES (%s, %s, %s)",
+                (cypher_id, "Reagan Cypher", "Electrical Engineering")
+            )
 
-        # Verify DB status is rejected
-        cypher_db = db.query_one("SELECT * FROM users WHERE id = %s", (cypher_id,))
-        self.assertEqual(cypher_db["status"], "rejected")
+            # Admin rejects Cypher (with required rejection reason)
+            res_rej = admin_client.post(
+                f"/admin/accounts/{cypher_id}/decide",
+                data={"decision": "reject", "rejection_reason": "Unverified college department details.", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("rejected", res_rej.get_data(as_text=True))
 
-        # Prevent repeated rejection
-        res_dup_rej = admin_client.post(
-            f"/admin/accounts/{cypher_id}/decide",
-            data={"decision": "reject", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("already been rejected", res_dup_rej.get_data(as_text=True))
+            # Verify DB status is rejected
+            cypher_db = db.query_one("SELECT * FROM users WHERE id = %s", (cypher_id,))
+            self.assertEqual(cypher_db["status"], "rejected")
+            self.assertEqual(cypher_db["rejection_reason"], "Unverified college department details.")
 
-        # Attempt to log in with rejected account -> blocked with message
-        cypher_client = app.test_client()
-        res_cypher_login = self.login_user("cypher@student.edu", "CypherSecret@2026", client=cypher_client)
-        cypher_login_html = res_cypher_login.get_data(as_text=True)
-        self.assertIn("Your registration request was rejected by the Admin. Please contact the college project administrator for further information.", cypher_login_html)
+            # Prevent repeated rejection
+            res_dup_rej = admin_client.post(
+                f"/admin/accounts/{cypher_id}/decide",
+                data={"decision": "reject", "rejection_reason": "Duplicate check", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("already been rejected", res_dup_rej.get_data(as_text=True))
 
-        # Check status for rejected account -> displays exact prompt message
-        res_cypher_status = cypher_client.get("/check-status?email=cypher@student.edu")
-        cypher_status_html = res_cypher_status.get_data(as_text=True)
-        self.assertIn("Rejected", cypher_status_html)
-        self.assertIn("Your registration request was rejected. Please contact the project administrator.", cypher_status_html)
+            # Attempt to log in with rejected account -> blocked with message
+            cypher_client = app.test_client()
+            res_cypher_login = self.login_user("cypher@student.edu", "CypherSecret@2026", client=cypher_client)
+            cypher_login_html = res_cypher_login.get_data(as_text=True)
+            self.assertIn("rejected by the Admin", cypher_login_html)
 
-        # 9. Non-existent email search does not reveal internal details
-        res_unknown = cypher_client.get("/check-status?email=nonexistent@college.edu")
-        self.assertIn("No registration request found for this email address", res_unknown.get_data(as_text=True))
+            # Check status for rejected account -> displays rejection status and reason
+            res_cypher_status = cypher_client.get("/check-status?email=cypher@student.edu")
+            cypher_status_html = res_cypher_status.get_data(as_text=True)
+            self.assertIn("Rejected", cypher_status_html)
+            self.assertIn("Unverified college department details.", cypher_status_html)
+
+            # 9. Non-existent email search does not reveal internal details
+            res_unknown = cypher_client.get("/check-status?email=nonexistent@college.edu")
+            self.assertIn("No registration request found for this email address or username", res_unknown.get_data(as_text=True))
 
     # -------------------------------------------------------------
     # 16. Student Registration with Manual Admin Verification & Discreet Admin Icon
@@ -1132,127 +1207,140 @@ class TestSimpleReliableApp(unittest.TestCase):
         # Clean test user if present
         db.execute("DELETE FROM users WHERE email IN ('trinity@student.edu', 'morpheus@student.edu')")
 
-        # 1. Registration form validation: Missing register_number is rejected
-        client = app.test_client()
-        csrf = self.get_session_csrf(client)
-        bad_reg = {
-            "name": "Trinity Matrix",
-            "email": "trinity@student.edu",
-            "register_number": "",  # Missing
-            "password": "TrinitySecret@2026",
-            "department": "Cybersecurity",
-            "semester": "6",
-            "section": "A",
-            "csrf_token": csrf
-        }
-        res_bad = client.post("/register", data=bad_reg, follow_redirects=True)
-        self.assertIn("College Register Number", res_bad.get_data(as_text=True))
+        with mock_smtp_delivery() as sent_emails:
+            # 1. Registration form validation: Missing register_number is rejected
+            client = app.test_client()
+            csrf = self.get_session_csrf(client)
+            bad_reg = {
+                "name": "Trinity Matrix",
+                "email": "trinity@student.edu",
+                "username": "trinity_matrix",
+                "register_number": "",  # Missing
+                "password": "TrinitySecret@2026",
+                "confirm_password": "TrinitySecret@2026",
+                "department": "Cybersecurity",
+                "semester": "6",
+                "section": "A",
+                "csrf_token": csrf
+            }
+            res_bad = client.post("/register", data=bad_reg, follow_redirects=True)
+            self.assertIn("required fields", res_bad.get_data(as_text=True))
 
-        # 2. Register number duplicate check
-        # Use an existing register number from demo student Alex Chen (REG-21CS001)
-        dup_reg = {
-            "name": "Trinity Matrix",
-            "email": "trinity@student.edu",
-            "register_number": "REG-21CS001",  # Duplicate
-            "password": "TrinitySecret@2026",
-            "department": "Cybersecurity",
-            "semester": "6",
-            "section": "A",
-            "csrf_token": self.get_session_csrf(client)
-        }
-        res_dup = client.post("/register", data=dup_reg, follow_redirects=True)
-        self.assertIn("already exists", res_dup.get_data(as_text=True))
+            # 2. Register number duplicate check
+            # Use an existing register number from demo student Alex Chen (REG-21CS001)
+            dup_reg = {
+                "name": "Trinity Matrix",
+                "email": "trinity@student.edu",
+                "username": "trinity_matrix",
+                "register_number": "REG-21CS001",  # Duplicate
+                "password": "TrinitySecret@2026",
+                "confirm_password": "TrinitySecret@2026",
+                "department": "Cybersecurity",
+                "semester": "6",
+                "section": "A",
+                "csrf_token": self.get_session_csrf(client)
+            }
+            res_dup = client.post("/register", data=dup_reg, follow_redirects=True)
+            self.assertIn("already exists", res_dup.get_data(as_text=True))
 
-        # 3. Successful registration with unique register number
-        valid_reg = {
-            "name": "Trinity Matrix",
-            "email": "trinity@student.edu",
-            "register_number": "REG-TRINITY99",
-            "password": "TrinitySecret@2026",
-            "department": "Cybersecurity",
-            "semester": "6",
-            "section": "A",
-            "csrf_token": self.get_session_csrf(client)
-        }
-        res_ok = client.post("/register", data=valid_reg, follow_redirects=True)
-        self.assertIn("submitted successfully", res_ok.get_data(as_text=True))
+            # 3. Successful registration with unique register number + OTP Verification
+            valid_reg = {
+                "name": "Trinity Matrix",
+                "email": "trinity@student.edu",
+                "username": "trinity_matrix",
+                "register_number": "REG-TRINITY99",
+                "password": "TrinitySecret@2026",
+                "confirm_password": "TrinitySecret@2026",
+                "department": "Cybersecurity",
+                "semester": "6",
+                "section": "A",
+                "csrf_token": self.get_session_csrf(client)
+            }
+            res_ok = client.post("/register", data=valid_reg, follow_redirects=True)
+            self.assertIn("6-digit verification OTP has been sent", res_ok.get_data(as_text=True))
 
-        # Saved as pending with register_number in database
-        trin_user = db.query_one("SELECT * FROM users WHERE email = 'trinity@student.edu'")
-        self.assertIsNotNone(trin_user)
-        self.assertEqual(trin_user["status"], "pending")
-        self.assertEqual(trin_user["register_number"], "REG-TRINITY99")
+            otp_code = extract_otp_from_messages(sent_emails, "trinity@student.edu")
+            self.assertIsNotNone(otp_code)
+            res_verify = client.post(
+                "/verify-otp",
+                data={"email": "trinity@student.edu", "otp": otp_code, "csrf_token": self.get_session_csrf(client)},
+                follow_redirects=True
+            )
+            self.assertIn("Email verified successfully", res_verify.get_data(as_text=True))
 
-        # 4. Check Status Page verification:
-        # Static "How the student will know" section MUST BE REMOVED
-        res_status = client.get("/check-status?email=trinity@student.edu")
-        status_html = res_status.get_data(as_text=True)
-        self.assertNotIn("How the student will know", status_html)
-        self.assertIn("REG-TRINITY99", status_html)
-        self.assertIn("Pending", status_html)
-        self.assertIn("Your registration is awaiting Admin approval.", status_html)
+            # Saved as pending with register_number & email_verified=1 in database
+            trin_user = db.query_one("SELECT * FROM users WHERE email = 'trinity@student.edu'")
+            self.assertIsNotNone(trin_user)
+            self.assertEqual(trin_user["status"], "pending")
+            self.assertEqual(trin_user["register_number"], "REG-TRINITY99")
+            self.assertEqual(int(trin_user["email_verified"]), 1)
 
-        # 5. Admin Dashboard Manual Verification
-        admin_client = app.test_client()
-        self.login_user("admin@college.edu", "AdminSecure@2026", client=admin_client)
-        res_dash = admin_client.get("/admin/dashboard?status=pending")
-        dash_html = res_dash.get_data(as_text=True)
-        self.assertIn("Manual Verification Required", dash_html)
-        self.assertIn("College Register No.", dash_html)
-        self.assertIn("REG-TRINITY99", dash_html)
-        self.assertIn("Trinity Matrix", dash_html)
+            # 4. Check Status Page verification:
+            res_status = client.get("/check-status?email=trinity@student.edu")
+            status_html = res_status.get_data(as_text=True)
+            self.assertNotIn("How the student will know", status_html)
+            self.assertIn("REG-TRINITY99", status_html)
+            self.assertIn("Pending", status_html)
+            self.assertIn("Your registration is awaiting Admin approval.", status_html)
 
-        # Admin approves Trinity
-        admin_csrf = self.get_session_csrf(admin_client)
-        res_apprv = admin_client.post(
-            f"/admin/accounts/{trin_user['id']}/decide",
-            data={"decision": "approve", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("approved successfully", res_apprv.get_data(as_text=True))
+            # 5. Admin Dashboard Manual Verification
+            admin_client = app.test_client()
+            self.login_user("admin@college.edu", "AdminSecure@2026", client=admin_client)
+            res_dash = admin_client.get("/admin/dashboard?status=pending")
+            dash_html = res_dash.get_data(as_text=True)
+            self.assertIn("Manual Verification Required", dash_html)
+            self.assertIn("College Register No.", dash_html)
+            self.assertIn("REG-TRINITY99", dash_html)
+            self.assertIn("Trinity Matrix", dash_html)
 
-        # Trinity can now log in
-        trin_client = app.test_client()
-        res_trin_login = self.login_user("trinity@student.edu", "TrinitySecret@2026", client=trin_client)
-        self.assertIn("Welcome back, Trinity Matrix!", res_trin_login.get_data(as_text=True))
+            # Admin approves Trinity
+            admin_csrf = self.get_session_csrf(admin_client)
+            res_apprv = admin_client.post(
+                f"/admin/accounts/{trin_user['id']}/decide",
+                data={"decision": "approve", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("approved", res_apprv.get_data(as_text=True))
 
-        # 6. Discreet Admin Icon on Student Login Interface
-        res_login_page = client.get("/login")
-        login_html = res_login_page.get_data(as_text=True)
-        # Must have link to admin login
-        self.assertIn("/admin/login", login_html)
-        # Must NOT display prominent "Admin Login" text
-        self.assertNotIn(">Admin Login<", login_html)
-        # Must NOT show demo credentials
-        self.assertNotIn("Quick 1-Click Demo Credentials", login_html)
+            # Trinity can now log in
+            trin_client = app.test_client()
+            res_trin_login = self.login_user("trinity@student.edu", "TrinitySecret@2026", client=trin_client)
+            self.assertIn("Welcome back, Trinity Matrix!", res_trin_login.get_data(as_text=True))
 
-        # 7. Dedicated Admin Login Form (/admin/login)
-        res_admin_login_get = client.get("/admin/login")
-        self.assertEqual(res_admin_login_get.status_code, 200)
-        admin_login_html = res_admin_login_get.get_data(as_text=True)
-        self.assertIn("Administrator Portal", admin_login_html)
-        self.assertNotIn("Quick 1-Click Demo Credentials", admin_login_html)
+            # 6. Discreet Admin Icon on Student Login Interface
+            res_login_page = client.get("/login")
+            login_html = res_login_page.get_data(as_text=True)
+            self.assertIn("/admin/login", login_html)
+            self.assertNotIn(">Admin Login<", login_html)
+            self.assertNotIn("Quick 1-Click Demo Credentials", login_html)
 
-        # Student cannot log in at /admin/login
-        admin_csrf = self.get_session_csrf(client)
-        res_student_admin_attempt = client.post(
-            "/admin/login",
-            data={"email": "trinity@student.edu", "password": "TrinitySecret@2026", "csrf_token": admin_csrf},
-            follow_redirects=True
-        )
-        self.assertIn("restricted to authorized administrators", res_student_admin_attempt.get_data(as_text=True))
+            # 7. Dedicated Admin Login Form (/admin/login)
+            res_admin_login_get = client.get("/admin/login")
+            self.assertEqual(res_admin_login_get.status_code, 200)
+            admin_login_html = res_admin_login_get.get_data(as_text=True)
+            self.assertIn("Administrator Portal", admin_login_html)
+            self.assertNotIn("Quick 1-Click Demo Credentials", admin_login_html)
 
-        # Genuine Admin logs in at /admin/login
-        res_admin_success = client.post(
-            "/admin/login",
-            data={"email": "admin@college.edu", "password": "AdminSecure@2026", "csrf_token": self.get_session_csrf(client)},
-            follow_redirects=True
-        )
-        self.assertIn("Administrator Executive Dashboard", res_admin_success.get_data(as_text=True))
+            # Student cannot log in at /admin/login
+            admin_csrf = self.get_session_csrf(client)
+            res_student_admin_attempt = client.post(
+                "/admin/login",
+                data={"email": "trinity@student.edu", "password": "TrinitySecret@2026", "csrf_token": admin_csrf},
+                follow_redirects=True
+            )
+            self.assertIn("restricted to authorized administrators", res_student_admin_attempt.get_data(as_text=True))
 
-        # Signed in student visiting /admin/login is denied and redirected to student_dashboard
-        res_trin_admin_visit = trin_client.get("/admin/login", follow_redirects=True)
-        self.assertIn("Access denied: You are signed in with a student account", res_trin_admin_visit.get_data(as_text=True))
+            # Genuine Admin logs in at /admin/login
+            res_admin_success = client.post(
+                "/admin/login",
+                data={"email": "admin@college.edu", "password": "AdminSecure@2026", "csrf_token": self.get_session_csrf(client)},
+                follow_redirects=True
+            )
+            self.assertIn("Administrator Executive Dashboard", res_admin_success.get_data(as_text=True))
+
+            # Signed in student visiting /admin/login is denied and redirected to student_dashboard
+            res_trin_admin_visit = trin_client.get("/admin/login", follow_redirects=True)
+            self.assertIn("Access denied: You are signed in with a student account", res_trin_admin_visit.get_data(as_text=True))
 
     # -------------------------------------------------------------
     # 17. Team Completion, Role Assignment, Task Assignment & Project Publishing

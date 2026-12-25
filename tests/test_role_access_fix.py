@@ -156,8 +156,10 @@ class TestRoleAccessFix(unittest.TestCase):
             data={
                 "name": "Forged Role Test",
                 "email": "forged.role@student.edu",
+                "username": "forged_role_test",
                 "register_number": "REG-FORGE99",
                 "password": "Password@123",
+                "confirm_password": "Password@123",
                 "department": "Computer Science",
                 "semester": "6",
                 "role": "admin",
@@ -166,11 +168,13 @@ class TestRoleAccessFix(unittest.TestCase):
             },
             follow_redirects=True,
         )
-        self.assertIn("submitted successfully", res.get_data(as_text=True))
-        created = db.query_one("SELECT role, status FROM users WHERE email = 'forged.role@student.edu'")
+        html = res.get_data(as_text=True)
+        self.assertTrue("registration request was saved" in html or "6-digit verification OTP" in html)
+        created = db.query_one("SELECT role, status, email_verified FROM users WHERE email = 'forged.role@student.edu'")
         self.assertIsNotNone(created)
         self.assertEqual(created["role"], "student")
         self.assertEqual(created["status"], "pending")
+        self.assertEqual(int(created["email_verified"]), 0)
         db.execute("DELETE FROM users WHERE email = 'forged.role@student.edu'")
 
     def test_07_tampered_session_role_cannot_bypass_db_role_check(self):

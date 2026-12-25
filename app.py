@@ -150,6 +150,19 @@ def csrf_protect():
         if not expected or token != expected:
             abort(403, description="CSRF validation failed. Please refresh and try again.")
 
+def _validate_deadline(deadline_raw: str):
+    """Validate an optional YYYY-MM-DD deadline string. Returns (clean_str_or_none, error_or_none)."""
+    val = (deadline_raw or "").strip()
+    if not val:
+        return None, None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", val):
+        return None, "Task deadline must use YYYY-MM-DD format."
+    try:
+        datetime.strptime(val, "%Y-%m-%d")
+    except ValueError:
+        return None, "Invalid calendar date for task deadline."
+    return val, None
+
 def safe_int(val, default=0, min_val=None, max_val=None):
     """Safely parse integer inputs with optional min/max boundaries."""
     try:
@@ -293,11 +306,20 @@ SKILL_ALIASES = {
     "ai": "Artificial Intelligence",
     "nlp": "NLP",
     "sql": "SQL",
+    "mysql": "MySQL",
+    "sqlite": "SQLite",
     "html": "HTML",
     "css": "CSS",
     "iot": "IoT",
     "docker": "Docker",
-    "kubernetes": "Kubernetes"
+    "kubernetes": "Kubernetes",
+    "flask": "Flask",
+    "django": "Django",
+    "git": "Git",
+    "pytorch": "PyTorch",
+    "tensorflow": "TensorFlow",
+    "opencv": "OpenCV",
+    "rest api": "REST API",
 }
 
 STOPWORDS = {
@@ -1255,7 +1277,8 @@ def student_profile():
         else:
             db.execute(
                 """UPDATE student_profiles
-                   SET name = %s, department = %s, semester = %s, section = %s, interests = %s, bio = %s
+                   SET name = %s, department = %s, semester = %s, section = %s,
+                       interests = %s, bio = %s, updated_at = CURRENT_TIMESTAMP
                    WHERE user_id = %s""",
                 (name, department, semester, section, interests, bio, user_id)
             )
@@ -1363,11 +1386,30 @@ def create_project():
 
         if len(title) < 3:
             flash("Project title must be at least 3 characters long.", "error")
-            return render_template("student/project_create.html")
+            return render_template(
+                "student/project_create.html",
+                prefill_title=title,
+                prefill_description=description,
+                prefill_skills=required_skills_input,
+            )
 
         if len(description) < 10:
             flash("Project description must be at least 10 characters long.", "error")
-            return render_template("student/project_create.html")
+            return render_template(
+                "student/project_create.html",
+                prefill_title=title,
+                prefill_description=description,
+                prefill_skills=required_skills_input,
+            )
+
+        if not domain:
+            flash("Project domain is required.", "error")
+            return render_template(
+                "student/project_create.html",
+                prefill_title=title,
+                prefill_description=description,
+                prefill_skills=required_skills_input,
+            )
 
         # Prevent duplicate project creation caused by repeated submissions (Section 3)
         existing_dup = db.query_one(
@@ -1490,7 +1532,8 @@ def edit_project(project_id):
                 with db.transaction() as tx:
                     tx.execute(
                         """UPDATE projects
-                           SET title = %s, description = %s, domain = %s, max_members = %s, status = %s
+                           SET title = %s, description = %s, domain = %s, max_members = %s,
+                               status = %s, updated_at = CURRENT_TIMESTAMP
                            WHERE id = %s""",
                         (title, description, domain, max_members, status, project_id)
                     )
@@ -1707,10 +1750,17 @@ def view_project_details(project_id):
 @app.route("/students/<int:user_id>")
 @student_required
 def view_student_profile(user_id):
-    student_user = db.query_one(
-        "SELECT id, role, status, created_at FROM users WHERE id = %s AND role = 'student'",
-        (user_id,)
-    )
+    current_user_id = session["user_id"]
+    if user_id == current_user_id:
+        student_user = db.query_one(
+            "SELECT id, role, status, created_at FROM users WHERE id = %s AND role = 'student'",
+            (user_id,)
+        )
+    else:
+        student_user = db.query_one(
+            "SELECT id, role, status, created_at FROM users WHERE id = %s AND role = 'student' AND status = 'approved'",
+            (user_id,)
+        )
     if not student_user:
         abort(404, description="Student profile not found.")
 
@@ -1838,12 +1888,56 @@ def apply_to_project(project_id):
         flash("Please provide a brief application message explaining your interest and relevant skills.", "warning")
         return redirect(next_page)
 
-    # Save application in MySQL
-    db.execute(
-        """INSERT INTO project_applications (project_id, applicant_id, owner_id, message, status)
-           VALUES (%s, %s, %s, %s, 'pending')""",
-        (project_id, user_id, project["owner_id"], message)
-    )
+    lock_suffix = " FOR UPDATE" if db.is_mysql else ""
+    try:
+        with db.transaction() as tx:
+            locked_project = tx.query_one(
+                f"SELECT id, title, owner_id, max_members, status FROM projects WHERE id = %s{lock_suffix}",
+                (project_id,)
+            )
+            if not locked_project:
+                abort(404, description="Project not found.")
+            if locked_project["owner_id"] == user_id:
+                outcome = ("warning", "You cannot apply to join your own project.")
+            elif locked_project["status"] != "open":
+                outcome = ("error", "This project is closed and not accepting applications.")
+            else:
+                existing_member = tx.query_one(
+                    "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
+                    (project_id, user_id)
+                )
+                if existing_member:
+                    outcome = ("info", "You are already a member of this project team.")
+                else:
+                    pending_app = tx.query_one(
+                        "SELECT id FROM project_applications WHERE project_id = %s AND applicant_id = %s AND status = 'pending'",
+                        (project_id, user_id)
+                    )
+                    if pending_app:
+                        outcome = ("warning", "You already have a pending application for this project.")
+                    else:
+                        member_count_row = tx.query_one(
+                            "SELECT COUNT(*) as count FROM team_members WHERE project_id = %s",
+                            (project_id,)
+                        )
+                        member_count = member_count_row["count"] if member_count_row else 0
+                        if member_count >= locked_project["max_members"]:
+                            outcome = ("error", "This project team has reached maximum capacity.")
+                        else:
+                            tx.execute(
+                                """INSERT INTO project_applications (project_id, applicant_id, owner_id, message, status)
+                                   VALUES (%s, %s, %s, %s, 'pending')""",
+                                (project_id, user_id, locked_project["owner_id"], message)
+                            )
+                            outcome = ("created", locked_project["title"])
+    except Exception as e:
+        logger.exception("Error submitting application for project %s (%s)", project_id, type(e).__name__)
+        flash("Could not submit application right now. Please try again.", "error")
+        return redirect(next_page)
+
+    if outcome[0] != "created":
+        flash(outcome[1], outcome[0])
+        return redirect(next_page)
 
     applicant_name = session.get("name", "A student")
     app_msg = f"{applicant_name} applied to join your project '{project['title']}'."
@@ -1884,21 +1978,40 @@ def find_teammates(project_id):
 
     # 2. Retrieve current members & check capacity
     members = db.query_all(
-        """SELECT tm.*, sp.name, sp.department, sp.semester
+        """SELECT tm.*, sp.name, sp.department, sp.semester, sp.section
            FROM team_members tm
            JOIN student_profiles sp ON tm.student_id = sp.user_id
-           WHERE tm.project_id = %s""",
-        (project_id,)
+           WHERE tm.project_id = %s
+           ORDER BY (tm.student_id = %s) DESC, sp.name ASC""",
+        (project_id, project["owner_id"])
     )
     current_count = len(members)
+    available_slots = max(0, project["max_members"] - current_count)
     is_full = (current_count >= project["max_members"])
 
-    # 3. Retrieve pending invitations for this project
+    # Calculate team-level required skill coverage from existing confirmed members
+    team_skills_raw = []
+    for m in members:
+        m_rows = db.query_all(
+            "SELECT skill_name FROM student_skills WHERE user_id = %s ORDER BY skill_name ASC",
+            (m["student_id"],)
+        )
+        m_skills = [r["skill_name"] for r in m_rows]
+        m["skills"] = m_skills
+        team_skills_raw.extend(m_skills)
+    team_skill_coverage = calculate_skill_match(required_skills, team_skills_raw)
+
+    # 3. Retrieve pending invitations & pending applications for this project
     pending_invites = db.query_all(
         "SELECT recipient_id FROM invitations WHERE project_id = %s AND status = 'pending'",
         (project_id,)
     )
     pending_recipient_ids = {pi["recipient_id"] for pi in pending_invites}
+    pending_apps = db.query_all(
+        "SELECT applicant_id FROM project_applications WHERE project_id = %s AND status = 'pending'",
+        (project_id,)
+    )
+    pending_applicant_ids = {pa["applicant_id"] for pa in pending_apps}
     member_ids = {m["student_id"] for m in members}
 
     candidates = []
@@ -1907,7 +2020,7 @@ def find_teammates(project_id):
     if total_required > 0 and not is_full and project["status"] == "open":
         # Retrieve all approved students (excluding owner and confirmed members)
         candidate_users = db.query_all(
-            """SELECT u.id as user_id, sp.name, sp.department, sp.semester, sp.section, sp.bio
+            """SELECT u.id as user_id, sp.name, sp.department, sp.semester, sp.section, sp.bio, sp.interests
                FROM users u
                JOIN student_profiles sp ON u.id = sp.user_id
                WHERE u.role = 'student' AND u.status = 'approved' AND u.id != %s""",
@@ -1923,17 +2036,27 @@ def find_teammates(project_id):
             seen_candidate_ids.add(cid)
 
             has_pending = cid in pending_recipient_ids
+            has_pending_app = cid in pending_applicant_ids
 
             # Retrieve candidate's saved skills
             cand_skills_rows = db.query_all(
-                "SELECT skill_name FROM student_skills WHERE user_id = %s",
+                "SELECT skill_name FROM student_skills WHERE user_id = %s ORDER BY skill_name ASC",
                 (cid,)
             )
-            match_result = calculate_skill_match(
-                required_skills,
-                [s["skill_name"] for s in cand_skills_rows]
-            )
+            cand_skills = parse_and_normalize_skills([s["skill_name"] for s in cand_skills_rows])
+            match_result = calculate_skill_match(required_skills, cand_skills)
             match_pct = match_result["match_percentage"] if match_result["match_percentage"] is not None else 0
+
+            # Previous project experience (projects led or confirmed team memberships excluding this project)
+            prev_projects = db.query_all(
+                """SELECT DISTINCT p.id, p.title, p.domain,
+                          CASE WHEN p.owner_id = %s THEN 'Lead' ELSE 'Member' END as exp_role
+                   FROM projects p
+                   LEFT JOIN team_members tm ON p.id = tm.project_id AND tm.student_id = %s
+                   WHERE (p.owner_id = %s OR tm.student_id = %s) AND p.id != %s
+                   ORDER BY p.created_at DESC LIMIT 3""",
+                (cid, cid, cid, cid, project_id)
+            )
 
             candidates.append({
                 "user_id": cid,
@@ -1942,11 +2065,15 @@ def find_teammates(project_id):
                 "semester": cand["semester"],
                 "section": cand["section"],
                 "bio": cand["bio"],
+                "interests": (cand.get("interests") or "").strip(),
+                "technical_skills": cand_skills,
+                "previous_projects": prev_projects,
                 "match_percentage": match_pct,
                 "match_category": match_result["match_rating"],
                 "matched_skills": match_result["matched_skills"],
                 "missing_skills": match_result["missing_skills"],
-                "has_pending_invitation": has_pending
+                "has_pending_invitation": has_pending,
+                "has_pending_application": has_pending_app,
             })
 
         # Sort descending by match percentage, then candidate name
@@ -1957,7 +2084,9 @@ def find_teammates(project_id):
         project=project,
         required_skills=required_skills,
         members=members,
+        available_slots=available_slots,
         is_full=is_full,
+        team_skill_coverage=team_skill_coverage,
         candidates=candidates
     )
 
@@ -1977,53 +2106,70 @@ def send_invitation(project_id):
     if not project or project["owner_id"] != user_id:
         abort(403, description="Only the project owner can send invitations.")
 
-    if project["status"] != "open":
-        flash("Cannot invite: This project is currently closed.", "error")
+    if recipient_id <= 0:
+        flash("Please select a valid student to invite.", "error")
         return redirect(url_for("find_teammates", project_id=project_id))
 
-    # Check capacity
-    member_count_row = db.query_one(
-        "SELECT COUNT(*) as count FROM team_members WHERE project_id = %s",
-        (project_id,)
-    )
-    member_count = member_count_row["count"] if member_count_row else 0
-    if member_count >= project["max_members"]:
-        flash("Cannot invite: Project team has reached maximum capacity.", "error")
+    lock_suffix = " FOR UPDATE" if db.is_mysql else ""
+    recipient_name = "Student"
+    try:
+        with db.transaction() as tx:
+            locked_project = tx.query_one(
+                f"SELECT id, title, owner_id, max_members, status FROM projects WHERE id = %s{lock_suffix}",
+                (project_id,)
+            )
+            if not locked_project or locked_project["owner_id"] != user_id:
+                abort(403, description="Only the project owner can send invitations.")
+            if locked_project["status"] != "open":
+                outcome = ("error", "Cannot invite: This project is currently closed.")
+            else:
+                member_count_row = tx.query_one(
+                    "SELECT COUNT(*) as count FROM team_members WHERE project_id = %s",
+                    (project_id,)
+                )
+                member_count = member_count_row["count"] if member_count_row else 0
+                if member_count >= locked_project["max_members"]:
+                    outcome = ("error", "Cannot invite: Project team has reached maximum capacity.")
+                else:
+                    recipient = tx.query_one(
+                        """SELECT u.id, u.role, u.status, sp.name
+                           FROM users u
+                           JOIN student_profiles sp ON u.id = sp.user_id
+                           WHERE u.id = %s AND u.role = 'student'""",
+                        (recipient_id,)
+                    )
+                    if not recipient or recipient["status"] != "approved":
+                        outcome = ("error", "Selected student account is not eligible.")
+                    else:
+                        recipient_name = recipient["name"]
+                        existing_member = tx.query_one(
+                            "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
+                            (project_id, recipient_id)
+                        )
+                        if existing_member:
+                            outcome = ("warning", "Student is already a member of this project.")
+                        else:
+                            existing_inv = tx.query_one(
+                                "SELECT id FROM invitations WHERE project_id = %s AND recipient_id = %s AND status = 'pending'",
+                                (project_id, recipient_id)
+                            )
+                            if existing_inv:
+                                outcome = ("warning", "A pending invitation already exists for this student.")
+                            else:
+                                tx.execute(
+                                    """INSERT INTO invitations (project_id, sender_id, recipient_id, message, status)
+                                       VALUES (%s, %s, %s, %s, 'pending')""",
+                                    (project_id, user_id, recipient_id, message)
+                                )
+                                outcome = ("sent", locked_project["title"])
+    except Exception as e:
+        logger.exception("Error sending invitation for project %s (%s)", project_id, type(e).__name__)
+        flash("Could not send invitation right now. Please try again.", "error")
         return redirect(url_for("find_teammates", project_id=project_id))
 
-    # Check recipient eligibility
-    recipient = db.query_one(
-        "SELECT u.id, u.status, sp.name FROM users u JOIN student_profiles sp ON u.id = sp.user_id WHERE u.id = %s",
-        (recipient_id,)
-    )
-    if not recipient or recipient["status"] != "approved":
-        flash("Selected student account is not eligible.", "error")
+    if outcome[0] != "sent":
+        flash(outcome[1], outcome[0])
         return redirect(url_for("find_teammates", project_id=project_id))
-
-    # Check already member
-    existing_member = db.query_one(
-        "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
-        (project_id, recipient_id)
-    )
-    if existing_member:
-        flash("Student is already a member of this project.", "warning")
-        return redirect(url_for("find_teammates", project_id=project_id))
-
-    # Reject duplicate pending invitations (Section 9)
-    existing_inv = db.query_one(
-        "SELECT id FROM invitations WHERE project_id = %s AND recipient_id = %s AND status = 'pending'",
-        (project_id, recipient_id)
-    )
-    if existing_inv:
-        flash("A pending invitation already exists for this student.", "warning")
-        return redirect(url_for("find_teammates", project_id=project_id))
-
-    # Insert invitation
-    db.execute(
-        """INSERT INTO invitations (project_id, sender_id, recipient_id, message, status)
-           VALUES (%s, %s, %s, %s, 'pending')""",
-        (project_id, user_id, recipient_id, message)
-    )
 
     # Real notification (Section 12)
     owner_name = session.get("name", "Project Owner")
@@ -2035,7 +2181,7 @@ def send_invitation(project_id):
         inv_msg
     )
 
-    flash(f"Invitation successfully sent to {recipient['name']}!", "success")
+    flash(f"Invitation successfully sent to {recipient_name}!", "success")
     return redirect(url_for("find_teammates", project_id=project_id))
 
 @app.route("/invitations/<int:invitation_id>/respond", methods=["POST"])
@@ -2249,6 +2395,8 @@ def sent_invitations():
             (inv["recipient_id"],)
         )
         inv["recipient_skills"] = [s["skill_name"] for s in skills_rows]
+        inv["available_slots"] = max(0, inv["max_members"] - inv["current_member_count"])
+        inv["is_full"] = (inv["current_member_count"] >= inv["max_members"])
 
     # Query counts for all 3 filters + total
     counts_raw = db.query_all(
@@ -2423,6 +2571,8 @@ def student_dashboard():
     for p in projects_lead:
         s_rows = db.query_all("SELECT skill_name FROM project_required_skills WHERE project_id = %s", (p["id"],))
         p["required_skills"] = [s["skill_name"] for s in s_rows]
+        p["available_slots"] = max(0, p["max_members"] - p["member_count"])
+        p["is_full"] = (p["member_count"] >= p["max_members"])
 
     # 2. Projects I've Joined (show all non-owner memberships regardless of role casing/customization)
     projects_joined = db.query_all(
@@ -2436,6 +2586,9 @@ def student_dashboard():
            ORDER BY tm.joined_at DESC""",
         (user_id, user_id)
     )
+    for p in projects_joined:
+        p["available_slots"] = max(0, p["max_members"] - p["member_count"])
+        p["is_full"] = (p["member_count"] >= p["max_members"])
 
     # 3. Project Applications Received
     applications_received = db.query_all(
@@ -2451,14 +2604,19 @@ def student_dashboard():
            ORDER BY (CASE WHEN a.status = 'pending' THEN 1 ELSE 2 END), a.created_at DESC""",
         (user_id,)
     )
+    received_app_counts = {"all": len(applications_received), "pending": 0, "accepted": 0, "rejected": 0}
     for app_item in applications_received:
+        st = app_item.get("status")
+        if st in received_app_counts:
+            received_app_counts[st] += 1
+        app_item["available_slots"] = max(0, app_item["max_members"] - app_item["current_member_count"])
+        app_item["is_full"] = (app_item["current_member_count"] >= app_item["max_members"])
         app_skills_rows = db.query_all(
             "SELECT skill_name FROM student_skills WHERE user_id = %s ORDER BY skill_name ASC",
             (app_item["applicant_id"],)
         )
         app_skills = [s["skill_name"] for s in app_skills_rows]
         app_item["applicant_skills"] = app_skills
-        app_skills_set = {s.lower() for s in app_skills}
 
         req_rows = db.query_all(
             "SELECT skill_name FROM project_required_skills WHERE project_id = %s",
@@ -2467,6 +2625,8 @@ def student_dashboard():
         match_result = calculate_skill_match([r["skill_name"] for r in req_rows], app_skills)
         app_item["match_percentage"] = match_result["match_percentage"] if match_result["match_percentage"] is not None else 0
         app_item["match_rating"] = match_result["match_rating"]
+        app_item["matched_skills"] = match_result["matched_skills"]
+        app_item["missing_skills"] = match_result["missing_skills"]
 
     # 4. My Submitted Applications
     my_applications = db.query_all(
@@ -2479,6 +2639,11 @@ def student_dashboard():
            ORDER BY a.created_at DESC""",
         (user_id,)
     )
+    my_app_counts = {"all": len(my_applications), "pending": 0, "accepted": 0, "rejected": 0}
+    for app_sub in my_applications:
+        st = app_sub.get("status")
+        if st in my_app_counts:
+            my_app_counts[st] += 1
 
     # 5. Invitations Received
     invitations = db.query_all(
@@ -2502,11 +2667,16 @@ def student_dashboard():
         (user_id,)
     )
 
-    # 7. Notifications
+    # 7. Notifications (with unread count from existing is_read column)
     notifications = db.query_all(
-        "SELECT * FROM notifications WHERE user_id = %s ORDER BY created_at DESC LIMIT 15",
+        "SELECT * FROM notifications WHERE user_id = %s ORDER BY created_at DESC LIMIT 20",
         (user_id,)
     )
+    unread_row = db.query_one(
+        "SELECT COUNT(*) as count FROM notifications WHERE user_id = %s AND is_read = 0",
+        (user_id,)
+    )
+    unread_notification_count = unread_row["count"] if unread_row else 0
 
     # 8. Task Progress for authorized projects
     my_tasks = db.query_all(
@@ -2527,12 +2697,37 @@ def student_dashboard():
         projects_lead=projects_lead,
         projects_joined=projects_joined,
         applications_received=applications_received,
+        received_app_counts=received_app_counts,
         my_applications=my_applications,
+        my_app_counts=my_app_counts,
         originality_checks=originality_checks,
         invitations=invitations,
         notifications=notifications,
+        unread_notification_count=unread_notification_count,
         my_tasks=my_tasks
     )
+
+
+@app.route("/notifications/<int:notification_id>/read", methods=["POST"])
+@student_required
+def mark_notification_read(notification_id):
+    user_id = session["user_id"]
+    notif = db.query_one("SELECT id, user_id FROM notifications WHERE id = %s", (notification_id,))
+    if not notif:
+        abort(404, description="Notification not found.")
+    if notif["user_id"] != user_id:
+        abort(403, description="Unauthorized to modify this notification.")
+    db.execute("UPDATE notifications SET is_read = 1 WHERE id = %s AND user_id = %s", (notification_id, user_id))
+    return redirect(url_for("student_dashboard"))
+
+
+@app.route("/notifications/read-all", methods=["POST"])
+@student_required
+def mark_all_notifications_read():
+    user_id = session["user_id"]
+    db.execute("UPDATE notifications SET is_read = 1 WHERE user_id = %s AND is_read = 0", (user_id,))
+    flash("All notifications marked as read.", "info")
+    return redirect(url_for("student_dashboard"))
 
 
 # =====================================================================
@@ -2593,17 +2788,25 @@ def project_workspace(project_id):
     )
 
     total_tasks = len(tasks)
+    todo_tasks = sum(1 for t in tasks if t["status"] == "to_do")
+    in_progress_tasks = sum(1 for t in tasks if t["status"] == "in_progress")
     completed_tasks = sum(1 for t in tasks if t["status"] == "completed")
     progress_pct = int(round((completed_tasks / total_tasks) * 100)) if total_tasks > 0 else 0
+    available_slots = max(0, project["max_members"] - len(members))
+    is_full = (len(members) >= project["max_members"])
 
     return render_template(
         "student/workspace.html",
         project=project,
         is_owner=is_owner,
         members=members,
+        available_slots=available_slots,
+        is_full=is_full,
         required_skills=req_skills,
         tasks=tasks,
         total_tasks=total_tasks,
+        todo_tasks=todo_tasks,
+        in_progress_tasks=in_progress_tasks,
         completed_tasks=completed_tasks,
         progress_pct=progress_pct
     )
@@ -2685,7 +2888,9 @@ def finalize_team(project_id):
                 priority_val = "medium"
 
             deadline_val = deadlines[i].strip() if i < len(deadlines) else ""
-            deadline_str = deadline_val if deadline_val else None
+            deadline_str, deadline_err = _validate_deadline(deadline_val)
+            if deadline_err:
+                deadline_str = None
 
             task_desc = descs[i].strip() if i < len(descs) else ""
 
@@ -2799,7 +3004,10 @@ def create_task(project_id):
     if priority not in ("low", "medium", "high"):
         priority = "medium"
     deadline_raw = request.form.get("deadline", "").strip()
-    deadline = deadline_raw if deadline_raw else None
+    deadline, deadline_err = _validate_deadline(deadline_raw)
+    if deadline_err:
+        flash(deadline_err, "error")
+        return redirect(url_for("project_workspace", project_id=project_id))
 
     if not title:
         flash("Task title is required.", "error")
@@ -2853,7 +3061,7 @@ def update_task_status(task_id):
     if not task:
         abort(404, description="Task not found.")
 
-    project = db.query_one("SELECT id, owner_id FROM projects WHERE id = %s", (task["project_id"],))
+    project = db.query_one("SELECT id, title, owner_id FROM projects WHERE id = %s", (task["project_id"],))
     if not project:
         abort(404, description="Project not found.")
 
@@ -2871,7 +3079,16 @@ def update_task_status(task_id):
     if not (is_owner or is_assignee):
         abort(403, description="You can only update the status of tasks assigned to you.")
 
-    db.execute("UPDATE tasks SET status = %s WHERE id = %s", (new_status, task_id))
+    db.execute(
+        "UPDATE tasks SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+        (new_status, task_id)
+    )
+    if new_status == "completed" and task["status"] != "completed" and user_id != project["owner_id"]:
+        member_name = session.get("name", "A team member")
+        create_notification(
+            project["owner_id"],
+            f"{member_name} marked task '{task['title']}' as Completed in '{project['title']}'."
+        )
     flash("Task status updated.", "info")
     return redirect(url_for("project_workspace", project_id=task["project_id"]))
 
@@ -3245,6 +3462,40 @@ def generate_idea_enhancements(title: str, description: str, college_matches: li
     }
 
 
+def _get_student_originality_history(user_id: int, limit: int = 50) -> list:
+    """Return a student's own originality check history enriched with closest match & category."""
+    checks = db.query_all(
+        """SELECT * FROM originality_checks
+           WHERE student_id = %s
+           ORDER BY checked_at DESC LIMIT %s""",
+        (user_id, int(limit))
+    )
+    for chk in checks:
+        score = int(chk.get("highest_college_similarity") or 0)
+        if score >= 70:
+            chk["similarity_category"] = "High Similarity"
+        elif score >= 40:
+            chk["similarity_category"] = "Moderate Similarity"
+        else:
+            chk["similarity_category"] = "Low Similarity"
+
+        top_match = db.query_one(
+            """SELECT matched_project_id, source_title, similarity_percentage
+               FROM originality_check_results
+               WHERE check_id = %s AND source_type = 'college'
+               ORDER BY similarity_percentage DESC, id ASC
+               LIMIT 1""",
+            (chk["id"],)
+        )
+        if top_match:
+            chk["closest_project_id"] = top_match.get("matched_project_id")
+            chk["closest_project_title"] = top_match.get("source_title")
+        else:
+            chk["closest_project_id"] = None
+            chk["closest_project_title"] = None
+    return checks
+
+
 @app.route("/originality", methods=["GET", "POST"])
 @student_required
 def originality_checker():
@@ -3271,19 +3522,21 @@ def originality_checker():
         (user_id,)
     )
 
-    # Load recent originality checks history for this student (Section 13)
-    recent_checks = db.query_all(
-        """SELECT * FROM originality_checks
-           WHERE student_id = %s
-           ORDER BY checked_at DESC LIMIT 5""",
-        (user_id,)
-    )
+    # Load originality check history for this student enriched with closest matched project & category
+    recent_checks = _get_student_originality_history(user_id, limit=50)
 
     if request.method == "POST":
         title = request.form.get("title", "").strip()
         description = request.form.get("description", "").strip()
         project_id_raw = request.form.get("project_id", "")
         exclude_project_id = safe_int(project_id_raw, default=None) if project_id_raw else None
+        if exclude_project_id is not None:
+            owned_proj = db.query_one(
+                "SELECT id FROM projects WHERE id = %s AND owner_id = %s",
+                (exclude_project_id, user_id)
+            )
+            if not owned_proj:
+                abort(403, description="You can only exclude your own project from self-comparison.")
 
         if len(title) < 3:
             flash("Please enter a proposed project title of at least 3 characters.", "warning")
@@ -3412,6 +3665,9 @@ def originality_checker():
         except Exception as e:
             print(f"Error persisting originality check history: {e}")
 
+        # Reload history so the newly executed check appears immediately
+        recent_checks = _get_student_originality_history(user_id, limit=50)
+
     # Handle GET request with prefill parameters
     elif request.method == "GET":
         title = request.args.get("title", "").strip()
@@ -3458,7 +3714,12 @@ def view_originality_report(check_id):
         abort(403, description="Unauthorized to view this originality report.")
 
     results = db.query_all(
-        "SELECT * FROM originality_check_results WHERE check_id = %s ORDER BY similarity_percentage DESC, id ASC",
+        """SELECT r.*, p.domain as project_domain, sp.name as project_owner_name
+           FROM originality_check_results r
+           LEFT JOIN projects p ON r.matched_project_id = p.id
+           LEFT JOIN student_profiles sp ON p.owner_id = sp.user_id
+           WHERE r.check_id = %s
+           ORDER BY r.similarity_percentage DESC, r.id ASC""",
         (check_id,)
     )
 
@@ -3480,8 +3741,8 @@ def view_originality_report(check_id):
                 "description": r["source_description"],
                 "score": score,
                 "level": level,
-                "domain": "College Project",
-                "owner_name": "Student Project"
+                "domain": r.get("project_domain") or "College Project",
+                "owner_name": r.get("project_owner_name") or "Student Project"
             })
         else:
             external_matches.append({
@@ -3537,10 +3798,7 @@ def view_originality_report(check_id):
         "SELECT id, title, description, domain FROM projects WHERE owner_id = %s ORDER BY created_at DESC",
         (user_id,)
     )
-    recent_checks = db.query_all(
-        "SELECT * FROM originality_checks WHERE student_id = %s ORDER BY checked_at DESC LIMIT 5",
-        (user_id,)
-    )
+    recent_checks = _get_student_originality_history(user_id, limit=50)
 
     return render_template(
         "student/originality.html",
@@ -3658,12 +3916,17 @@ def admin_dashboard():
     total_students = approved_count
     total_projects = get_count("SELECT COUNT(*) as count FROM projects")
     open_projects = get_count("SELECT COUNT(*) as count FROM projects WHERE status = 'open'")
+    closed_projects = get_count("SELECT COUNT(*) as count FROM projects WHERE status = 'closed'")
 
     stats = {
         "total_students": total_students,
+        "total_registered": all_count,
+        "approved_students": approved_count,
         "pending_requests": pending_count,
+        "rejected_requests": rejected_count,
         "total_projects": total_projects,
-        "open_projects": open_projects
+        "open_projects": open_projects,
+        "closed_projects": closed_projects,
     }
 
     # Student-Created Projects Overview Query & Filtering

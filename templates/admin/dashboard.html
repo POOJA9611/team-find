@@ -21,19 +21,25 @@
     <div class="card">
       <div style="font-size: 11px; font-weight: 700; color: var(--color-text-secondary); text-transform: uppercase;">Total Students</div>
       <div style="font-size: 28px; font-weight: 800; color: var(--color-primary); margin-top: 4px;">{{ stats.total_students }}</div>
-      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">Registered & Approved</div>
+      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">
+        Registered &amp; Approved ({{ stats.total_registered if stats.total_registered is defined else counts.all }} total requests)
+      </div>
     </div>
 
     <div class="card">
       <div style="font-size: 11px; font-weight: 700; color: var(--color-text-secondary); text-transform: uppercase;">Account Requests</div>
       <div style="font-size: 28px; font-weight: 800; color: var(--color-warning); margin-top: 4px;">{{ stats.pending_requests }}</div>
-      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">Awaiting Review</div>
+      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">
+        Pending &bull; {{ counts.approved }} Approved &bull; {{ counts.rejected }} Rejected
+      </div>
     </div>
 
     <div class="card">
       <div style="font-size: 11px; font-weight: 700; color: var(--color-text-secondary); text-transform: uppercase;">Total Projects</div>
       <div style="font-size: 28px; font-weight: 800; color: var(--color-secondary); margin-top: 4px;">{{ stats.total_projects }}</div>
-      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">{{ stats.open_projects }} Open for Teammates</div>
+      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">
+        {{ stats.open_projects }} Open for Teammates &bull; {{ project_counts.closed }} Closed
+      </div>
     </div>
   </div>
 
@@ -73,10 +79,19 @@
       <strong>Manual Verification Required:</strong> Admins must physically inspect the student's College ID Card or official departmental enrollment record before approving an account request. This portal does not connect to automated college identity registries. If verification is incomplete or proof is missing, keep the request as <em>Pending</em>.
     </div>
 
+    <!-- Student Search Filter -->
+    <div style="margin-bottom: 14px;">
+      <input type="text"
+             id="studentRequestSearchInput"
+             placeholder="Filter displayed students by name, email, register number, or department..."
+             class="form-input"
+             style="max-width: 480px; font-size: 13px; padding: 7px 12px;">
+    </div>
+
     <!-- Requests Table for Selected Filter -->
     {% if requests_list %}
       <div class="table-responsive">
-        <table class="table">
+        <table class="table" id="studentRequestsTable">
           <thead>
             <tr>
               <th>Student Name & Email</th>
@@ -90,7 +105,7 @@
           </thead>
           <tbody>
             {% for req in requests_list %}
-              <tr>
+              <tr class="student-request-row" data-search="{{ req.name|lower }} {{ req.email|lower }} {{ (req.username or '')|lower }} {{ (req.register_number or '')|lower }} {{ (req.department or '')|lower }}">
                 <td>
                   <strong>{{ req.name }}</strong>
                   <div style="font-size: 11px; color: var(--color-text-secondary);">
@@ -220,7 +235,7 @@
                name="project_search"
                value="{{ project_search }}"
                placeholder="Search by project title, student name, email, department..."
-               class="form-control"
+               class="form-input"
                style="flex: 1; min-width: 260px; font-size: 13px; padding: 7px 12px;">
         <button type="submit" class="btn btn-primary btn-sm" style="padding: 7px 16px;">
           Search
@@ -318,7 +333,7 @@
                   {% endif %}
                 </td>
                 <td style="font-size: 12px; color: var(--color-text-secondary); white-space: nowrap;">
-                  {{ p.created_at[:10] if p.created_at else 'N/A' }}
+                  {{ (p.created_at|string)[:10] if p.created_at else 'N/A' }}
                 </td>
               </tr>
             {% endfor %}
@@ -337,8 +352,21 @@
   </div>
 
   <script>
-    // Live client-side instant filter for student projects table
+    // Live client-side instant filter for student requests & projects tables
     document.addEventListener("DOMContentLoaded", function () {
+      var reqInput = document.getElementById("studentRequestSearchInput");
+      var reqTable = document.getElementById("studentRequestsTable");
+      if (reqInput && reqTable) {
+        reqInput.addEventListener("input", function () {
+          var term = this.value.trim().toLowerCase();
+          var rows = reqTable.querySelectorAll("tbody tr.student-request-row");
+          rows.forEach(function (row) {
+            var data = row.getAttribute("data-search") || "";
+            row.style.display = (!term || data.indexOf(term) !== -1) ? "" : "none";
+          });
+        });
+      }
+
       var searchInput = document.getElementById("projectOverviewSearchInput");
       var table = document.getElementById("studentProjectsTable");
       if (!searchInput || !table) return;

@@ -89,6 +89,11 @@
             </div>
             <div style="font-size: 12px; color: var(--color-text-secondary);">
               Team Size: <strong>{{ inv.current_member_count }}</strong> / {{ inv.max_members }} Members
+              {% if inv.is_full %}
+                <span class="badge badge-danger" style="margin-left: 6px;">Team Full</span>
+              {% else %}
+                <span style="color: var(--color-success); margin-left: 6px;">({{ inv.available_slots }} slot{{ 's' if inv.available_slots != 1 else '' }} remaining)</span>
+              {% endif %}
             </div>
           </div>
 

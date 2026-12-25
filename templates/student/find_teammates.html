@@ -15,6 +15,11 @@
         <h1 style="margin: 0 0 6px 0;">Find Matching Students</h1>
         <p class="subtitle" style="margin: 0;">
           Project: <strong>{{ project.title }}</strong> &bull; {{ project.domain }} &bull; Team Size: <strong>{{ members|length }}</strong> of {{ project.max_members }} Members
+          {% if is_full %}
+            &bull; <span class="badge badge-danger" style="font-size: 11px;">Team Full</span>
+          {% else %}
+            &bull; <span style="color: var(--color-success); font-weight: 600;">{{ available_slots }} open position{{ 's' if available_slots != 1 else '' }}</span>
+          {% endif %}
         </p>
       </div>
 
@@ -49,6 +54,57 @@
         {% endfor %}
       </div>
     </div>
+    {% if required_skills and team_skill_coverage %}
+      <div style="margin-top: 14px; padding: 12px 14px; background-color: var(--color-bg); border-radius: var(--radius-md); border: 1px solid var(--color-border);">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
+          <span style="font-size: 12px; font-weight: 700; color: var(--color-text-main);">
+            Current Team Skill Coverage ({{ members|length }} Member{{ 's' if members|length != 1 else '' }})
+          </span>
+          <span class="badge {% if (team_skill_coverage.match_percentage or 0) >= 80 %}badge-success{% elif (team_skill_coverage.match_percentage or 0) >= 40 %}badge-warning{% else %}badge-danger{% endif %}">
+            {{ team_skill_coverage.match_percentage or 0 }}% Covered ({{ team_skill_coverage.matched_skills|length }}/{{ team_skill_coverage.total_required }})
+          </span>
+        </div>
+        <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px;">
+          <span style="font-size: 11px; font-weight: 700; color: var(--color-success); min-width: 115px;">Covered by Team:</span>
+          {% for sk in team_skill_coverage.matched_skills %}
+            <span class="skill-pill matched">{{ sk }}</span>
+          {% else %}
+            <span style="font-size: 12px; color: var(--color-text-secondary);">None yet</span>
+          {% endfor %}
+        </div>
+        <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+          <span style="font-size: 11px; font-weight: 700; color: var(--color-error); min-width: 115px;">Still Missing:</span>
+          {% for sk in team_skill_coverage.missing_skills %}
+            <span class="skill-pill missing">{{ sk }}</span>
+          {% else %}
+            <span style="font-size: 12px; color: var(--color-success); font-weight: 600;">All required skills are covered by your current team!</span>
+          {% endfor %}
+        </div>
+      </div>
+    {% endif %}
+
+    <!-- Current Team Members Roster -->
+    <div style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--color-border);">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
+        <span style="font-size: 12px; font-weight: 700; color: var(--color-text-main);">
+          Current Team Members ({{ members|length }} / {{ project.max_members }})
+        </span>
+        <span style="font-size: 12px; color: var(--color-text-secondary);">
+          {% if is_full %}0 positions remaining{% else %}{{ available_slots }} open position{{ 's' if available_slots != 1 else '' }} remaining{% endif %}
+        </span>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+        {% for m in members %}
+          <div style="display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; background: var(--color-bg); border: 1px solid var(--color-border); border-radius: var(--radius-sm); font-size: 12px;">
+            <strong>{{ m.name }}</strong>
+            <span style="color: var(--color-text-secondary);">&bull; {{ m.department }}</span>
+            <span class="badge {% if m.student_id == project.owner_id %}badge-primary{% else %}badge-gray{% endif %}" style="font-size: 10px;">
+              {{ m.role|capitalize }}
+            </span>
+          </div>
+        {% endfor %}
+      </div>
+    </div>
   </div>
 
   <!-- Status / Capacity Notices -->
@@ -73,16 +129,43 @@
       </div>
 
       {% if candidates %}
-        <div style="display: flex; flex-direction: column; gap: 16px;">
+        <!-- Cross-Section & Skill Filter Bar -->
+        <div class="card" style="padding: 14px 18px; margin-bottom: 16px;">
+          <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+            <input type="text"
+                   id="candidateSearchInput"
+                   class="form-input"
+                   style="flex: 2; min-width: 220px; padding: 8px 12px; font-size: 13px;"
+                   placeholder="Search candidates across sections by name, skill, interest, department, or section...">
+            <select id="candidateDeptFilter" class="form-select" style="flex: 1; min-width: 180px; padding: 8px 12px; font-size: 13px;">
+              <option value="">All Departments</option>
+              {% for dept in candidates|map(attribute='department')|unique|sort %}
+                <option value="{{ dept|lower }}">{{ dept }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div id="candidatesList" style="display: flex; flex-direction: column; gap: 16px;">
           {% for cand in candidates %}
-            <div class="card" style="padding: 22px;">
+            <div class="card candidate-card"
+                 data-search="{{ cand.name|lower }} {{ cand.department|lower }} {{ (cand.section or '')|lower }} {{ (cand.interests or '')|lower }} {{ cand.technical_skills|join(' ')|lower }}"
+                 data-dept="{{ cand.department|lower }}"
+                 style="padding: 22px;">
               <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
                 <div>
                   <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                    <h3 style="margin: 0; font-size: 17px;">{{ cand.name }}</h3>
+                    <h3 style="margin: 0; font-size: 17px;">
+                      <a href="{{ url_for('view_student_profile', user_id=cand.user_id, from_project=project.id) }}" style="color: var(--color-primary); text-decoration: none;">
+                        {{ cand.name }}
+                      </a>
+                    </h3>
                     <span class="badge {% if cand.match_percentage >= 80 %}badge-excellent{% elif cand.match_percentage >= 60 %}badge-good{% elif cand.match_percentage >= 40 %}badge-partial{% else %}badge-low{% endif %}">
                       {{ cand.match_percentage }}% Matching Accuracy &bull; {{ cand.match_category }}
                     </span>
+                    {% if cand.has_pending_application %}
+                      <span class="badge badge-warning" style="font-size: 11px;">Already Applied (Pending Review)</span>
+                    {% endif %}
                   </div>
                   <div style="font-size: 12px; color: var(--color-text-secondary); margin-top: 3px;">
                     {{ cand.department }} &bull; Semester {{ cand.semester }} {% if cand.section %}&bull; Section {{ cand.section }}{% endif %}
@@ -91,9 +174,26 @@
 
                 <!-- Invite Action Button -->
                 <div>
-                  <button type="button" class="btn btn-primary btn-sm" onclick="toggleInviteForm('invite-form-{{ cand.user_id }}')">
-                    Send Invitation
-                  </button>
+                  {% if cand.has_pending_invitation %}
+                    <button type="button" class="btn btn-outline btn-sm" disabled title="An invitation is already pending for this student">
+                      Invitation Pending
+                    </button>
+                  {% else %}
+                    <button type="button" class="btn btn-primary btn-sm" onclick="toggleInviteForm('invite-form-{{ cand.user_id }}')">
+                      Send Invitation
+                    </button>
+                  {% endif %}
+                </div>
+              </div>
+
+              <!-- Visual Match Progress Bar -->
+              <div style="margin-bottom: 12px;">
+                <div style="display: flex; justify-content: space-between; font-size: 11.5px; color: var(--color-text-secondary); margin-bottom: 4px;">
+                  <span>Skill Match: <strong>{{ cand.matched_skills|length }}</strong> of <strong>{{ required_skills|length }}</strong> required skills</span>
+                  <strong style="color: var(--color-primary);">{{ cand.match_percentage }}%</strong>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" style="width: {{ cand.match_percentage }}%; background-color: {% if cand.match_percentage >= 80 %}var(--color-success){% elif cand.match_percentage >= 60 %}var(--color-secondary){% elif cand.match_percentage >= 40 %}var(--color-warning){% else %}#9CA3AF{% endif %};"></div>
                 </div>
               </div>
 
@@ -138,6 +238,21 @@
                 </div>
               </div>
 
+              {% if cand.interests %}
+                <div style="font-size: 12px; color: var(--color-text-main); margin-bottom: 8px;">
+                  <strong style="color: var(--color-text-secondary);">Interests:</strong> {{ cand.interests }}
+                </div>
+              {% endif %}
+
+              {% if cand.previous_projects %}
+                <div style="font-size: 12px; color: var(--color-text-main); margin-bottom: 8px;">
+                  <strong style="color: var(--color-text-secondary);">Previous Projects:</strong>
+                  {% for pp in cand.previous_projects %}
+                    <span class="badge badge-gray" style="font-size: 11px; margin-left: 4px;">{{ pp.title }} ({{ pp.exp_role }})</span>
+                  {% endfor %}
+                </div>
+              {% endif %}
+
               {% if cand.bio %}
                 <p style="font-size: 12px; color: var(--color-text-secondary); font-style: italic; margin: 0;">
                   "{{ cand.bio }}"
@@ -175,5 +290,27 @@
       el.style.display = el.style.display === 'none' ? 'block' : 'none';
     }
   }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    const searchInput = document.getElementById('candidateSearchInput');
+    const deptSelect = document.getElementById('candidateDeptFilter');
+    const cards = document.querySelectorAll('.candidate-card');
+    if (!cards.length) return;
+
+    function filterCandidates() {
+      const term = (searchInput ? searchInput.value : '').trim().toLowerCase();
+      const dept = (deptSelect ? deptSelect.value : '').trim().toLowerCase();
+      cards.forEach(function (card) {
+        const hay = card.getAttribute('data-search') || '';
+        const cDept = card.getAttribute('data-dept') || '';
+        const matchTerm = !term || hay.indexOf(term) !== -1;
+        const matchDept = !dept || cDept === dept;
+        card.style.display = (matchTerm && matchDept) ? '' : 'none';
+      });
+    }
+
+    if (searchInput) searchInput.addEventListener('input', filterCandidates);
+    if (deptSelect) deptSelect.addEventListener('change', filterCandidates);
+  });
 </script>
 {% endblock %}

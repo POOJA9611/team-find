@@ -150,6 +150,8 @@
                   <span class="badge badge-success">Team Member</span>
                 {% elif proj.has_pending_application %}
                   <span class="badge badge-warning" style="background: #fef3c7; color: #92400e;">Application Pending</span>
+                {% elif proj.application_status == 'rejected' %}
+                  <span class="badge badge-danger">Application Declined</span>
                 {% elif proj.is_full %}
                   <span class="badge badge-gray" style="background: #e5e7eb; color: #4b5563;">Team Full</span>
                 {% endif %}
@@ -161,14 +163,14 @@
               <a href="{{ url_for('view_project_details', project_id=proj.id) }}" class="btn btn-outline btn-sm explore-btn">
                 View Project &rarr;
               </a>
-              {% if not proj.is_owner and not proj.is_member and not proj.is_full and not proj.has_pending_application %}
+              {% if not proj.is_owner and not proj.is_member and not proj.is_full and not proj.has_pending_application and proj.application_status != 'rejected' %}
                 <button type="button" class="btn btn-primary btn-sm explore-btn" onclick="toggleApplyForm('apply-form-{{ proj.id }}')">
                   Apply to Join
                 </button>
               {% endif %}
             </div>
 
-            {% if not proj.is_owner and not proj.is_member and not proj.is_full and not proj.has_pending_application %}
+            {% if not proj.is_owner and not proj.is_member and not proj.is_full and not proj.has_pending_application and proj.application_status != 'rejected' %}
               <!-- Inline Application Form -->
               <div id="apply-form-{{ proj.id }}" style="display: none; margin-top: 12px; padding: 12px; background: #fff; border: 1px solid var(--color-primary); border-radius: var(--radius-md);">
                 <form method="POST" action="{{ url_for('apply_to_project', project_id=proj.id) }}">
