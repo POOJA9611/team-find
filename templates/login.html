@@ -2,8 +2,10 @@
 
 {% block title %}Sign In - Student Project Finder{% endblock %}
 
+{% block main_class %}login-main{% endblock %}
+
 {% block content %}
-<div style="max-width: 440px; margin: 40px auto 0 auto;">
+<div class="login-card-wrap">
   <div class="card" style="position: relative; padding: 32px 28px;">
     <!-- Discreet Admin Access Icon -->
     <a href="{{ url_for('admin_login') }}"

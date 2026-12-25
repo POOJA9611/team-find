@@ -8,8 +8,8 @@
 </head>
 <body>
   <!-- Top Navigation Bar -->
-  <header class="navbar">
-    <div style="display: flex; align-items: center; gap: 16px;">
+  <header class="navbar{% if not session.get('user_id') %} navbar-public{% endif %}">
+    <div class="nav-brand-group" style="display: flex; align-items: center; gap: 16px;">
       <a href="{% if session.get('role') == 'admin' %}{{ url_for('admin_dashboard') }}{% elif session.get('role') == 'student' %}{{ url_for('student_dashboard') }}{% else %}{{ url_for('login') }}{% endif %}" class="nav-brand">
         <span>Student Project Finder</span>
       </a>
@@ -48,7 +48,7 @@
   </header>
 
   <!-- Main Container -->
-  <main class="container">
+  <main class="container {% block main_class %}{% endblock %}">
     <!-- Flash Messages -->
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% if messages %}
