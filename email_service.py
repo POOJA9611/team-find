@@ -21,6 +21,9 @@ def _get_smtp_settings() -> dict:
     use_ssl = os.getenv("SMTP_USE_SSL", "False").strip().lower() in ("1", "true", "yes", "on")
     username = os.getenv("SMTP_USERNAME", "").strip()
     password = os.getenv("SMTP_PASSWORD", "").strip()
+    if "gmail.com" in server.lower():
+        # Google displays 16-character App Passwords grouped with spaces; strip whitespace safely
+        password = password.replace(" ", "")
     sender_email = (os.getenv("SMTP_SENDER_EMAIL", "") or username).strip()
     sender_name = os.getenv("SMTP_SENDER_NAME", "Student Project Finder Administration").strip()
     return {

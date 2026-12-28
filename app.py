@@ -2001,29 +2001,37 @@ def find_teammates(project_id):
         team_skills_raw.extend(m_skills)
     team_skill_coverage = calculate_skill_match(required_skills, team_skills_raw)
 
-    # 3. Retrieve pending invitations & pending applications for this project
+    # 3. Retrieve pending invitations & pending/accepted applications for this project
     pending_invites = db.query_all(
         "SELECT recipient_id FROM invitations WHERE project_id = %s AND status = 'pending'",
         (project_id,)
     )
     pending_recipient_ids = {pi["recipient_id"] for pi in pending_invites}
-    pending_apps = db.query_all(
-        "SELECT applicant_id FROM project_applications WHERE project_id = %s AND status = 'pending'",
+    excluded_apps = db.query_all(
+        "SELECT applicant_id FROM project_applications WHERE project_id = %s AND status IN ('pending', 'accepted')",
         (project_id,)
     )
-    pending_applicant_ids = {pa["applicant_id"] for pa in pending_apps}
+    excluded_applicant_ids = {pa["applicant_id"] for pa in excluded_apps}
     member_ids = {m["student_id"] for m in members}
 
     candidates = []
 
-    # If project has required skills and is not closed/full, calculate match scores
+    # Project context tokens (title, description, domain, and required technologies) for profile relevance scoring
+    project_context_tokens = tokenize_text(
+        f"{project['title']} {project['description']} {project['domain']} {' '.join(required_skills)}"
+    )
+
+    # If project has required skills and is not closed/full, calculate top 5 match recommendations
     if total_required > 0 and not is_full and project["status"] == "open":
-        # Retrieve all approved students (excluding owner and confirmed members)
+        # Retrieve approved, verified students only (exclude owner, pending, rejected, unverified)
         candidate_users = db.query_all(
             """SELECT u.id as user_id, sp.name, sp.department, sp.semester, sp.section, sp.bio, sp.interests
                FROM users u
                JOIN student_profiles sp ON u.id = sp.user_id
-               WHERE u.role = 'student' AND u.status = 'approved' AND u.id != %s""",
+               WHERE u.role = 'student'
+                 AND u.status = 'approved'
+                 AND COALESCE(u.email_verified, 1) = 1
+                 AND u.id != %s""",
             (user_id,)
         )
 
@@ -2031,14 +2039,13 @@ def find_teammates(project_id):
 
         for cand in candidate_users:
             cid = cand["user_id"]
-            if cid in member_ids or cid in seen_candidate_ids:
-                continue  # Exclude existing team members and duplicate candidate rows
+            if cid in member_ids or cid in excluded_applicant_ids or cid in seen_candidate_ids:
+                continue  # Exclude team members, pending/accepted applicants, and duplicate rows
             seen_candidate_ids.add(cid)
 
             has_pending = cid in pending_recipient_ids
-            has_pending_app = cid in pending_applicant_ids
 
-            # Retrieve candidate's saved skills
+            # Retrieve candidate's saved skills / languages / technologies
             cand_skills_rows = db.query_all(
                 "SELECT skill_name FROM student_skills WHERE user_id = %s ORDER BY skill_name ASC",
                 (cid,)
@@ -2046,6 +2053,9 @@ def find_teammates(project_id):
             cand_skills = parse_and_normalize_skills([s["skill_name"] for s in cand_skills_rows])
             match_result = calculate_skill_match(required_skills, cand_skills)
             match_pct = match_result["match_percentage"] if match_result["match_percentage"] is not None else 0
+
+            req_keys = {s.lower() for s in required_skills}
+            additional_skills = [s for s in cand_skills if s.lower() not in req_keys]
 
             # Previous project experience (projects led or confirmed team memberships excluding this project)
             prev_projects = db.query_all(
@@ -2058,6 +2068,25 @@ def find_teammates(project_id):
                 (cid, cid, cid, cid, project_id)
             )
 
+            cand_interest_tokens = tokenize_text(f"{cand.get('interests') or ''} {cand.get('bio') or ''}")
+            prev_proj_tokens = tokenize_text(" ".join(f"{pp['title']} {pp['domain']}" for pp in prev_projects))
+            context_overlap = sorted((cand_interest_tokens | prev_proj_tokens) & project_context_tokens)
+
+            reason_parts = [
+                f"Matches {len(match_result['matched_skills'])} of {total_required} required skill(s)"
+                + (f" ({', '.join(match_result['matched_skills'])})" if match_result["matched_skills"] else "")
+            ]
+            if context_overlap:
+                reason_parts.append(f"profile interests/history align with {', '.join(context_overlap[:4])}")
+            if prev_projects:
+                reason_parts.append(f"{len(prev_projects)} previous project(s) recorded")
+            if additional_skills:
+                reason_parts.append(f"additional skills: {', '.join(additional_skills[:3])}")
+            recommendation_explanation = (
+                "; ".join(reason_parts)
+                + ". Based on stored profile information only, not a measure of actual ability."
+            )
+
             candidates.append({
                 "user_id": cid,
                 "name": cand["name"],
@@ -2067,17 +2096,29 @@ def find_teammates(project_id):
                 "bio": cand["bio"],
                 "interests": (cand.get("interests") or "").strip(),
                 "technical_skills": cand_skills,
+                "additional_skills": additional_skills,
                 "previous_projects": prev_projects,
+                "context_overlap": context_overlap,
                 "match_percentage": match_pct,
                 "match_category": match_result["match_rating"],
                 "matched_skills": match_result["matched_skills"],
                 "missing_skills": match_result["missing_skills"],
+                "recommendation_explanation": recommendation_explanation,
                 "has_pending_invitation": has_pending,
-                "has_pending_application": has_pending_app,
+                "has_pending_application": False,
             })
 
-        # Sort descending by match percentage, then candidate name
-        candidates.sort(key=lambda c: (-c["match_percentage"], c["name"]))
+        # Sort deterministically using stored skills, aligned interests/experience, and name, then keep Top 5
+        candidates.sort(
+            key=lambda c: (
+                -c["match_percentage"],
+                -len(c["context_overlap"]),
+                -len(c["previous_projects"]),
+                -len(c["additional_skills"]),
+                c["name"],
+            )
+        )
+        candidates = candidates[:5]
 
     return render_template(
         "student/find_teammates.html",

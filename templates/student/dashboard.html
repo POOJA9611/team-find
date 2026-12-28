@@ -48,6 +48,9 @@
                 <span class="badge {% if proj.status == 'open' %}badge-success{% else %}badge-gray{% endif %}" style="margin-left: 6px;">
                   {{ proj.status }}
                 </span>
+                {% if proj.is_published %}
+                  <span class="badge badge-success" style="margin-left: 6px;">Published</span>
+                {% endif %}
               </div>
               <span style="font-size: 12px; color: var(--color-text-secondary);">
                 Team: <strong>{{ proj.member_count }}</strong> / {{ proj.max_members }}

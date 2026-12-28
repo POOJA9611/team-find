@@ -118,16 +118,36 @@ python seed_admin.py
 ```
 *Default Admin Credentials:* `admin@college.edu` / `AdminSecure@2026`
 
-Populate sample students, projects, and tasks for visual evaluation:
+Populate comprehensive academic student dataset and projects:
 ```bash
 python seed_demo.py
 ```
-*Pre-configured Demo Accounts:*
-- **Alex Chen** (CS / ML): `alex@student.edu` / `Student@2026`
-- **Maya Patel** (IT / Frontend): `maya@student.edu` / `Student@2026`
-- **Liam Davis** (Data Science / PyTorch): `liam@student.edu` / `Student@2026`
-- **Pooja Sharma** (CS / Full-Stack): `pooja@student.edu` / `Student@2026`
-- **John Pending** (Pending Admin Approval): `john.pending@student.edu` / `Student@2026`
+*Platform Accounts Overview:*
+- **Administrator Accounts:**
+  - `admin@college.edu` / `AdminSecure@2026`
+  - `bharadwajpoojar@gmail.com` / `Pooja_@ranganath9611`
+- **15 Enrolled Students (Password for all: `Student@2026`):**
+  - **Approved (10 Active Students):**
+    - `alex@student.edu` — Alex Chen (Computer Science / ML)
+    - `maya@student.edu` — Maya Patel (Information Technology / UI/UX)
+    - `liam@student.edu` — Liam Davis (Data Science / NLP)
+    - `pooja@student.edu` — Pooja Sharma (Computer Science / Full-Stack)
+    - `aarav.sharma@student.edu` — Aarav Sharma (AI & Data Science / Edge AI)
+    - `ananya.iyer@student.edu` — Ananya Iyer (Information Science / Cybersecurity)
+    - `rohan.kulkarni@student.edu` — Rohan Kulkarni (ECE / IoT & Embedded)
+    - `sneha.reddy@student.edu` — Sneha Reddy (Software Engineering / DevOps)
+    - `kavya.nair@student.edu` — Kavya Nair (Computer Science / Blockchain & FinTech)
+    - `vikram.malhotra@student.edu` — Vikram Malhotra (Information Technology / Cloud APIs)
+  - **Pending Verification (3 Students):**
+    - `john.pending@student.edu` — Johnathan Hayes (Electrical Engineering)
+    - `divya.menon@student.edu` — Divya Menon (Computer Science)
+    - `karthik.verma@student.edu` — Karthik Verma (Data Science)
+  - **Rejected Requests (2 Students):**
+    - `rahul.deshmukh@student.edu` — Rahul Deshmukh (Mechanical Engineering)
+    - `meera.joshi@student.edu` — Meera Joshi (Biotechnology)
+- **Projects Database:**
+  - 10 Active collaborative student projects with team workspaces, member roles, and task tracking
+  - 20 Total projects across all major domains for the Originality / Reality Checker
 
 ### 4. Run the Application
 ```bash

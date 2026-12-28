@@ -62,7 +62,12 @@
         <div class="card explore-card">
           <!-- 1. Category badge and match-score badge -->
           <div class="explore-card-header">
-            <span class="badge badge-primary">{{ proj.domain }}</span>
+            <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center;">
+              <span class="badge badge-primary">{{ proj.domain }}</span>
+              {% if proj.is_published %}
+                <span class="badge badge-success">Published</span>
+              {% endif %}
+            </div>
             {% if proj.matching_percentage is not none %}
               <span class="badge {% if proj.matching_percentage >= 80 %}badge-excellent{% elif proj.matching_percentage >= 60 %}badge-good{% elif proj.matching_percentage >= 40 %}badge-partial{% else %}badge-low{% endif %}">
                 {{ proj.matching_percentage }}% Match &bull; {{ proj.match_rating }}
@@ -148,6 +153,9 @@
                   <span class="badge badge-primary">Your Project</span>
                 {% elif proj.is_member %}
                   <span class="badge badge-success">Team Member</span>
+                  {% if proj.application_status == 'accepted' %}
+                    <span class="badge badge-success" style="margin-left: 4px;">Application Accepted</span>
+                  {% endif %}
                 {% elif proj.has_pending_application %}
                   <span class="badge badge-warning" style="background: #fef3c7; color: #92400e;">Application Pending</span>
                 {% elif proj.application_status == 'rejected' %}

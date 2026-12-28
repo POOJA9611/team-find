@@ -21,6 +21,9 @@
           <span class="badge {% if project.status == 'open' %}badge-success{% else %}badge-gray{% endif %}">
             {{ project.status|capitalize }}
           </span>
+          {% if project.is_published %}
+            <span class="badge badge-success">Published</span>
+          {% endif %}
           {% if match_pct is not none %}
             <span class="badge {% if match_pct >= 80 %}badge-excellent{% elif match_pct >= 60 %}badge-good{% elif match_pct >= 40 %}badge-partial{% else %}badge-low{% endif %}">
               {{ match_pct }}% Skill Match &bull; {{ match_rating }}

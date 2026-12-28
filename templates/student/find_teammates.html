@@ -122,9 +122,9 @@
   {% if required_skills and not is_full and project.status == 'open' %}
     <div>
       <div class="section-title">
-        <span>Recommended Matching Students ({{ candidates|length }})</span>
+        <span>Top {{ candidates|length }} Recommended Students (Max 5)</span>
         <span style="font-size: 12px; color: var(--color-text-secondary); font-weight: normal;">
-          Ranked by: (Distinct Required Skills Matched &divide; Total Distinct Required Skills) &times; 100
+          Based on stored skills, interests, and project history (not a measure of actual ability) &bull; Manual Invite Only
         </span>
       </div>
 
@@ -226,7 +226,7 @@
                 </div>
 
                 <!-- Missing Required Skills -->
-                <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
+                <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px;">
                   <span style="font-size: 11px; font-weight: 700; color: var(--color-text-secondary); min-width: 105px;">
                     Missing Skills ({{ cand.missing_skills|length }}):
                   </span>
@@ -236,7 +236,24 @@
                     <span style="font-size: 12px; color: var(--color-success); font-weight: 600;">Complete Match (All project skills matched)</span>
                   {% endfor %}
                 </div>
+
+                {% if cand.additional_skills %}
+                  <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
+                    <span style="font-size: 11px; font-weight: 700; color: var(--color-primary); min-width: 105px;">
+                      Additional Skills ({{ cand.additional_skills|length }}):
+                    </span>
+                    {% for s in cand.additional_skills[:6] %}
+                      <span class="skill-pill">{{ s }}</span>
+                    {% endfor %}
+                  </div>
+                {% endif %}
               </div>
+
+              {% if cand.recommendation_explanation %}
+                <div style="font-size: 12px; color: var(--color-text-main); background: #f8fafc; border-left: 3px solid var(--color-primary); padding: 8px 12px; border-radius: 4px; margin-bottom: 8px;">
+                  <strong style="color: var(--color-primary);">Why Recommended:</strong> {{ cand.recommendation_explanation }}
+                </div>
+              {% endif %}
 
               {% if cand.interests %}
                 <div style="font-size: 12px; color: var(--color-text-main); margin-bottom: 8px;">
