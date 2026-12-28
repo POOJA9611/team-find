@@ -38,7 +38,34 @@
       <div style="font-size: 11px; font-weight: 700; color: var(--color-text-secondary); text-transform: uppercase;">Total Projects</div>
       <div style="font-size: 28px; font-weight: 800; color: var(--color-secondary); margin-top: 4px;">{{ stats.total_projects }}</div>
       <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">
-        {{ stats.open_projects }} Open for Teammates &bull; {{ project_counts.closed }} Closed
+        {{ stats.open_projects }} Open for Teammates &bull; {{ project_counts.closed }} Closed &bull; {{ stats.project_creators }} Creator{{ 's' if stats.project_creators != 1 else '' }}
+      </div>
+    </div>
+  </div>
+
+  <!-- Collaboration Activity Metric Cards (Live DB Queries) -->
+  <div class="grid-3">
+    <div class="card">
+      <div style="font-size: 11px; font-weight: 700; color: var(--color-text-secondary); text-transform: uppercase;">Project Applications</div>
+      <div style="font-size: 28px; font-weight: 800; color: var(--color-primary); margin-top: 4px;">{{ stats.total_applications }}</div>
+      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">
+        {{ stats.pending_applications }} Pending &bull; {{ stats.accepted_applications }} Accepted &bull; {{ stats.rejected_applications }} Rejected
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-size: 11px; font-weight: 700; color: var(--color-text-secondary); text-transform: uppercase;">Team Memberships</div>
+      <div style="font-size: 28px; font-weight: 800; color: var(--color-success); margin-top: 4px;">{{ stats.total_team_memberships }}</div>
+      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">
+        Confirmed memberships across {{ stats.total_projects }} project{{ 's' if stats.total_projects != 1 else '' }}
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-size: 11px; font-weight: 700; color: var(--color-text-secondary); text-transform: uppercase;">Pending Invitations</div>
+      <div style="font-size: 28px; font-weight: 800; color: var(--color-warning); margin-top: 4px;">{{ stats.pending_invitations }}</div>
+      <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 2px;">
+        {{ stats.total_invitations }} Total &bull; {{ stats.accepted_invitations }} Accepted &bull; {{ stats.rejected_invitations }} Rejected
       </div>
     </div>
   </div>
@@ -331,6 +358,9 @@
                   {% else %}
                     <span class="badge badge-secondary">{{ p.status|capitalize }}</span>
                   {% endif %}
+                  <div style="font-size: 11px; color: var(--color-text-secondary); margin-top: 4px; white-space: nowrap;">
+                    Team: <strong>{{ p.member_count or 0 }}</strong>{% if p.max_members %}/{{ p.max_members }}{% endif %} &bull; Apps: <strong>{{ p.application_count or 0 }}</strong>
+                  </div>
                 </td>
                 <td style="font-size: 12px; color: var(--color-text-secondary); white-space: nowrap;">
                   {{ (p.created_at|string)[:10] if p.created_at else 'N/A' }}
@@ -386,7 +416,48 @@
     });
   </script>
 
-  <!-- SECTION 3: Registered Approved Students (Full Roster) -->
+  <!-- SECTION 3: Recent Project Activity -->
+  <div class="card" id="recent-project-activity">
+    <div class="section-title">
+      <span>Recent Project Activity ({{ recent_activity|length }})</span>
+      <span style="font-size: 12px; color: var(--color-text-secondary); font-weight: normal;">
+        Latest database-recorded project creations, applications, invitations, and team memberships
+      </span>
+    </div>
+
+    {% if recent_activity %}
+      <div class="table-responsive">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>Activity Type</th>
+              <th>Project</th>
+              <th>Student</th>
+              <th>Details</th>
+              <th>Timestamp</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for act in recent_activity %}
+              <tr>
+                <td><span class="badge {{ act.badge_class }}">{{ act.type }}</span></td>
+                <td><strong>{{ act.project_title }}</strong></td>
+                <td>{{ act.actor }}</td>
+                <td style="font-size: 12px; color: var(--color-text-secondary);">{{ act.detail }}</td>
+                <td style="font-size: 11px; color: var(--color-text-secondary); white-space: nowrap;">{{ act.occurred_at }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state">
+        <p>No project activity recorded yet.</p>
+      </div>
+    {% endif %}
+  </div>
+
+  <!-- SECTION 4: Registered Approved Students (Full Roster) -->
   <div class="card">
     <div class="section-title">
       <span>Registered Approved Students ({{ approved_students|length }})</span>

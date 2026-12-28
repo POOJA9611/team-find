@@ -27,7 +27,7 @@
         <div class="form-group">
           <label class="form-label" for="domain">Domain / Category *</label>
           <select id="domain" name="domain" class="form-select" required>
-            {% for d in ["Artificial Intelligence", "Machine Learning", "Web Development", "Mobile Development", "Cybersecurity", "Cloud Computing", "IoT", "Data Science", "Blockchain", "Healthcare", "Education", "Finance"] %}
+            {% for d in ["Artificial Intelligence", "Machine Learning", "Web Development", "Collaboration and Web Development", "Mobile Development", "Cyber Security", "Cybersecurity", "Cloud Computing", "IoT", "Data Analytics", "Data Science", "Blockchain", "Education Technology", "Healthcare", "Education", "Finance"] %}
               <option value="{{ d }}" {% if project.domain == d %}selected{% endif %}>{{ d }}</option>
             {% endfor %}
           </select>

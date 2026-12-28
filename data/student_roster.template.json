@@ -1,0 +1,617 @@
+{
+  "notes": "ADMINISTRATOR INPUT REQUIRED before running --apply: (1) Supply the 25th student name & confirm register number U18GH24S0174, (2) Supply real unique email addresses for the 23 students other than Pooja R (and resolve the bharadwajpoojar@gmail.com collision with the existing Admin account), (3) Confirm which 1 student is 'pending' and which 2 are 'rejected' (22 approved / 1 pending / 2 rejected total), (4) Assign an approved student's register_number as owner_register_number for each of the 5 projects.",
+  "students": [
+    {
+      "name": "Pooja R",
+      "register_number": "U18GH24S0150",
+      "email": "bharadwajpoojar@gmail.com",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Full-Stack Web Development. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Full-Stack Web Development",
+      "skills": [
+        "Python",
+        "Flask",
+        "MySQL",
+        "HTML",
+        "CSS",
+        "JavaScript"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Varshitha R",
+      "register_number": "U18GH24S0151",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on UI/UX & Frontend Design. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "UI/UX & Frontend Design",
+      "skills": [
+        "HTML",
+        "CSS",
+        "JavaScript",
+        "UI Design",
+        "Figma"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Thanushree R",
+      "register_number": "U18GH24S0152",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Data Analytics. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Data Analytics",
+      "skills": [
+        "Python",
+        "Pandas",
+        "MySQL",
+        "Data Analysis",
+        "Visualization"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Rashmi S",
+      "register_number": "U18GH24S0153",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Cyber Security. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Cyber Security",
+      "skills": [
+        "Python",
+        "Flask",
+        "Authentication",
+        "Cryptography",
+        "Network Security"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Kushal Gowda G",
+      "register_number": "U18GH24S0154",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Core Programming & Databases. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Core Programming & Databases",
+      "skills": [
+        "Java",
+        "Data Structures",
+        "SQL",
+        "DBMS",
+        "Git"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Balaji AJ",
+      "register_number": "U18GH24S0155",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Systems & Quality Assurance. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Systems & Quality Assurance",
+      "skills": [
+        "C",
+        "Python",
+        "Data Structures",
+        "Debugging",
+        "Testing"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Likith HS",
+      "register_number": "U18GH24S0156",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Responsive Web Design. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Responsive Web Design",
+      "skills": [
+        "HTML",
+        "CSS",
+        "Responsive Design",
+        "JavaScript",
+        "UX Design"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Naveen Kumar D",
+      "register_number": "U18GH24S0157",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Backend Engineering. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Backend Engineering",
+      "skills": [
+        "Python",
+        "MySQL",
+        "API Development",
+        "Flask",
+        "Software Engineering"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Kavipriya",
+      "register_number": "U18GH24S0158",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Business Data Analytics. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Business Data Analytics",
+      "skills": [
+        "Python",
+        "Pandas",
+        "Excel",
+        "Data Visualization"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Pragathi",
+      "register_number": "U18GH24S0159",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Product Design & Prototyping. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Product Design & Prototyping",
+      "skills": [
+        "UI Design",
+        "UX Design",
+        "Wireframing",
+        "Figma",
+        "CSS"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Vaishnavi",
+      "register_number": "U18GH24S0160",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Database Architecture. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Database Architecture",
+      "skills": [
+        "MySQL",
+        "SQL",
+        "Database Design",
+        "DBMS",
+        "Python"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Hamsa K",
+      "register_number": "U18GH24S0161",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Applied Machine Learning. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Applied Machine Learning",
+      "skills": [
+        "Python",
+        "Machine Learning",
+        "Pandas",
+        "Flask"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Vasantha M",
+      "register_number": "U18GH24S0162",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Software Engineering. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Software Engineering",
+      "skills": [
+        "Java",
+        "Python",
+        "Software Engineering",
+        "Git",
+        "Testing"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Uday R",
+      "register_number": "U18GH24S0163",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Application Security. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Application Security",
+      "skills": [
+        "Cryptography",
+        "Network Security",
+        "Authentication",
+        "MySQL",
+        "Python"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Irfan A",
+      "register_number": "U18GH24S0164",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Frontend & API Integration. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Frontend & API Integration",
+      "skills": [
+        "HTML",
+        "CSS",
+        "JavaScript",
+        "REST API",
+        "Git"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Ruqhaiya",
+      "register_number": "U18GH24S0165",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Reporting & BI Analytics. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Reporting & BI Analytics",
+      "skills": [
+        "Python",
+        "Excel",
+        "SQL",
+        "Data Analysis",
+        "Visualization"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Sharan M",
+      "register_number": "U18GH24S0166",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Algorithms & Problem Solving. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Algorithms & Problem Solving",
+      "skills": [
+        "C",
+        "Java",
+        "Data Structures",
+        "DBMS",
+        "Debugging"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Sachin LR",
+      "register_number": "U18GH24S0167",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on DevOps & Backend Systems. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "DevOps & Backend Systems",
+      "skills": [
+        "Python",
+        "Flask",
+        "Docker",
+        "Git",
+        "API Development"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Chethan R",
+      "register_number": "U18GH24S0168",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Interactive Web Apps. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Interactive Web Apps",
+      "skills": [
+        "HTML",
+        "JavaScript",
+        "Responsive Design",
+        "UI Design",
+        "MySQL"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Priya Darshini",
+      "register_number": "U18GH24S0169",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on NLP & Text Analytics. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "NLP & Text Analytics",
+      "skills": [
+        "Python",
+        "NLP",
+        "Pandas",
+        "Data Visualization",
+        "SQL"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Anagha HV",
+      "register_number": "U18GH24S0170",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Frontend & UX Engineering. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Frontend & UX Engineering",
+      "skills": [
+        "UI Design",
+        "UX Design",
+        "Figma",
+        "HTML",
+        "CSS",
+        "JavaScript"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Chinmayee N",
+      "register_number": "U18GH24S0171",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Full-Stack & QA Automation. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Full-Stack & QA Automation",
+      "skills": [
+        "Python",
+        "Flask",
+        "MySQL",
+        "Testing",
+        "Debugging",
+        "Git"
+      ],
+      "status": "approved",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Roshan baig",
+      "register_number": "U18GH24S0172",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Security & Backend. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Security & Backend",
+      "skills": [
+        "Java",
+        "Python",
+        "Network Security",
+        "Authentication",
+        "SQL"
+      ],
+      "status": "pending",
+      "email_verified": false,
+      "rejection_reason": null
+    },
+    {
+      "name": "Rakshitha S",
+      "register_number": "U18GH24S0173",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "Student focused on Data Engineering & BI. [Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Data Engineering & BI",
+      "skills": [
+        "Python",
+        "Pandas",
+        "Data Analysis",
+        "Database Design",
+        "Excel"
+      ],
+      "status": "rejected",
+      "email_verified": false,
+      "rejection_reason": "Pending administrator identity verification."
+    },
+    {
+      "name": "",
+      "register_number": "",
+      "email": "",
+      "username": "",
+      "department": "BCA",
+      "semester": 6,
+      "section": "A",
+      "bio": "[Admin-provided onboarding record; pending identity/email confirmation]",
+      "interests": "Software Engineering & Web Development",
+      "skills": [
+        "Python",
+        "SQL",
+        "HTML",
+        "CSS",
+        "Git"
+      ],
+      "status": "rejected",
+      "email_verified": false,
+      "rejection_reason": "Pending administrator identity verification."
+    }
+  ],
+  "projects": [
+    {
+      "title": "Smart Campus Resource Management System",
+      "domain": "Web Development",
+      "description": "Centralized campus resource booking and utilization tracker for laboratories, seminar halls, projectors, and equipment with conflict prevention and admin oversight.",
+      "max_members": 4,
+      "status": "open",
+      "required_skills": [
+        "Python",
+        "Flask",
+        "MySQL",
+        "HTML",
+        "CSS",
+        "JavaScript"
+      ],
+      "owner_register_number": "",
+      "is_published": false
+    },
+    {
+      "title": "Student Attendance and Academic Analytics System",
+      "domain": "Data Analytics",
+      "description": "Analytics platform that processes attendance logs and internal assessment marks to surface trends, attendance risk alerts, and visual departmental reports.",
+      "max_members": 4,
+      "status": "open",
+      "required_skills": [
+        "Python",
+        "Pandas",
+        "MySQL",
+        "Data Analysis",
+        "Visualization"
+      ],
+      "owner_register_number": "",
+      "is_published": false
+    },
+    {
+      "title": "Secure College Document Verification Platform",
+      "domain": "Cyber Security",
+      "description": "Tamper-evident academic certificate and document verification workflow using cryptographic hashing, authenticated issuer controls, and verification audit logs.",
+      "max_members": 4,
+      "status": "open",
+      "required_skills": [
+        "Python",
+        "Flask",
+        "MySQL",
+        "Authentication",
+        "Cryptography"
+      ],
+      "owner_register_number": "",
+      "is_published": false
+    },
+    {
+      "title": "Online Placement Preparation and Skill Assessment Portal",
+      "domain": "Education Technology",
+      "description": "Structured campus placement readiness portal featuring aptitude practice modules, topic-wise skill assessments, progress tracking, and weak-area recommendations.",
+      "max_members": 4,
+      "status": "open",
+      "required_skills": [
+        "HTML",
+        "CSS",
+        "JavaScript",
+        "Python",
+        "MySQL"
+      ],
+      "owner_register_number": "",
+      "is_published": false
+    },
+    {
+      "title": "College Event and Team Collaboration Management System",
+      "domain": "Collaboration and Web Development",
+      "description": "Unified platform for announcing college technical events, managing student registrations, coordinating project teams, assigning tasks, and tracking event readiness.",
+      "max_members": 4,
+      "status": "open",
+      "required_skills": [
+        "Python",
+        "Flask",
+        "MySQL",
+        "JavaScript",
+        "UI Design"
+      ],
+      "owner_register_number": "",
+      "is_published": false
+    }
+  ],
+  "applications": [],
+  "invitations": [],
+  "tasks": []
+}

@@ -452,10 +452,10 @@ def run_project_originality_check(project_id: int, trigger_event: str = "team_fo
 
     # Exclude current project from comparisons (never compare project against itself)
     other_projects = db.query_all(
-        """SELECT p.*, sp.name as owner_name
+        """SELECT p.*, COALESCE(sp.name, 'Historical Senior Project Archive') as owner_name
            FROM projects p
            JOIN users u ON p.owner_id = u.id
-           JOIN student_profiles sp ON u.id = sp.user_id
+           LEFT JOIN student_profiles sp ON u.id = sp.user_id
            WHERE p.id != %s
            ORDER BY p.created_at DESC""",
         (project_id,)
@@ -1597,9 +1597,9 @@ def explore_projects():
         FROM projects p
         JOIN users u ON p.owner_id = u.id
         JOIN student_profiles sp ON u.id = sp.user_id
-        WHERE p.status = 'open'
+        WHERE p.status = 'open' AND p.owner_id != %s
     """
-    params = []
+    params = [user_id]
 
     if query_search:
         sql += " AND (p.title LIKE %s OR p.description LIKE %s)"
@@ -3107,24 +3107,29 @@ def search_college_projects(title: str, description: str = "", exclude_project_i
     """
     if exclude_project_id:
         projects = db.query_all(
-            """SELECT p.id, p.title, p.description, p.domain, p.status, p.created_at, sp.name as owner_name
+            """SELECT p.id, p.title, p.description, p.domain, p.status, p.created_at,
+                      COALESCE(sp.name, 'Historical Senior Project Archive') as owner_name,
+                      u.role as owner_role
                FROM projects p
                JOIN users u ON p.owner_id = u.id
-               JOIN student_profiles sp ON u.id = sp.user_id
+               LEFT JOIN student_profiles sp ON u.id = sp.user_id
                WHERE p.id != %s
                ORDER BY p.created_at DESC""",
             (exclude_project_id,)
         )
     else:
         projects = db.query_all(
-            """SELECT p.id, p.title, p.description, p.domain, p.status, p.created_at, sp.name as owner_name
+            """SELECT p.id, p.title, p.description, p.domain, p.status, p.created_at,
+                      COALESCE(sp.name, 'Historical Senior Project Archive') as owner_name,
+                      u.role as owner_role
                FROM projects p
                JOIN users u ON p.owner_id = u.id
-               JOIN student_profiles sp ON u.id = sp.user_id
+               LEFT JOIN student_profiles sp ON u.id = sp.user_id
                ORDER BY p.created_at DESC"""
         )
 
     input_tokens = tokenize_text(title + " " + (description or ""))
+    input_skills_lower = {sk.lower(): sk for sk in _extract_mentioned_skills((title or "") + " " + (description or ""))}
     college_matches = []
 
     for p in projects:
@@ -3139,20 +3144,33 @@ def search_college_projects(title: str, description: str = "", exclude_project_i
         target_tokens = tokenize_text(combined_target)
 
         union_tokens = input_tokens.union(target_tokens)
+        intersection_tokens = input_tokens.intersection(target_tokens)
         if union_tokens:
-            intersection_tokens = input_tokens.intersection(target_tokens)
             jaccard = len(intersection_tokens) / len(union_tokens)
             score_pct = int(round(jaccard * 100))
         else:
             score_pct = 0
 
-        # Ratings (Section 6 & 11)
+        # Explainable breakdown: shared keywords, common technologies, and key differences
+        common_tech = [
+            t for t in tech_list
+            if t.lower() in input_skills_lower or t.lower() in (title + " " + (description or "")).lower()
+        ]
+        matched_keywords = sorted(intersection_tokens)[:12]
+        submitted_diff_keywords = sorted(input_tokens.difference(target_tokens))[:10]
+        existing_diff_keywords = sorted(target_tokens.difference(input_tokens))[:10]
+
+        # Ratings (70-100 High, 40-69 Moderate, 0-39 Low)
         if score_pct >= 70:
             level = "High Similarity"
         elif score_pct >= 40:
             level = "Moderate Similarity"
         else:
             level = "Low Similarity"
+
+        is_reference = ((p.get("owner_role") or "").strip().lower() == "admin") or (
+            "[Historical Reference]" in (p.get("description") or "")
+        )
 
         college_matches.append({
             "id": p["id"],
@@ -3162,8 +3180,13 @@ def search_college_projects(title: str, description: str = "", exclude_project_i
             "technologies": tech_str,
             "status": p["status"],
             "owner_name": p["owner_name"],
+            "is_reference": is_reference,
             "score": score_pct,
-            "level": level
+            "level": level,
+            "matched_keywords": matched_keywords,
+            "common_technologies": common_tech,
+            "submitted_diff_keywords": submitted_diff_keywords,
+            "existing_diff_keywords": existing_diff_keywords,
         })
 
     # Sort descending by similarity score
@@ -3912,11 +3935,21 @@ def admin_dashboard():
            WHERE u.role = 'student' AND u.status = 'approved' ORDER BY sp.name ASC"""
     )
 
-    # Platform Statistics
+    # Platform Statistics (all computed live from database queries)
     total_students = approved_count
     total_projects = get_count("SELECT COUNT(*) as count FROM projects")
     open_projects = get_count("SELECT COUNT(*) as count FROM projects WHERE status = 'open'")
     closed_projects = get_count("SELECT COUNT(*) as count FROM projects WHERE status = 'closed'")
+    project_creators_count = get_count("SELECT COUNT(DISTINCT owner_id) as count FROM projects")
+    total_applications = get_count("SELECT COUNT(*) as count FROM project_applications")
+    pending_applications = get_count("SELECT COUNT(*) as count FROM project_applications WHERE status = 'pending'")
+    accepted_applications = get_count("SELECT COUNT(*) as count FROM project_applications WHERE status = 'accepted'")
+    rejected_applications = get_count("SELECT COUNT(*) as count FROM project_applications WHERE status = 'rejected'")
+    total_team_memberships = get_count("SELECT COUNT(*) as count FROM team_members")
+    total_invitations = get_count("SELECT COUNT(*) as count FROM invitations")
+    pending_invitations = get_count("SELECT COUNT(*) as count FROM invitations WHERE status = 'pending'")
+    accepted_invitations = get_count("SELECT COUNT(*) as count FROM invitations WHERE status = 'accepted'")
+    rejected_invitations = get_count("SELECT COUNT(*) as count FROM invitations WHERE status = 'rejected'")
 
     stats = {
         "total_students": total_students,
@@ -3927,6 +3960,16 @@ def admin_dashboard():
         "total_projects": total_projects,
         "open_projects": open_projects,
         "closed_projects": closed_projects,
+        "project_creators": project_creators_count,
+        "total_applications": total_applications,
+        "pending_applications": pending_applications,
+        "accepted_applications": accepted_applications,
+        "rejected_applications": rejected_applications,
+        "total_team_memberships": total_team_memberships,
+        "total_invitations": total_invitations,
+        "pending_invitations": pending_invitations,
+        "accepted_invitations": accepted_invitations,
+        "rejected_invitations": rejected_invitations,
     }
 
     # Student-Created Projects Overview Query & Filtering
@@ -3936,9 +3979,11 @@ def admin_dashboard():
         project_status = "all"
 
     projects_sql = """
-        SELECT p.id, p.title, p.description, p.domain, p.status, p.created_at,
+        SELECT p.id, p.title, p.description, p.domain, p.status, p.max_members, p.created_at,
                u.id as student_id, u.email as student_email, u.register_number,
-               sp.name as creator_name, sp.department as creator_department, sp.semester as creator_semester
+               sp.name as creator_name, sp.department as creator_department, sp.semester as creator_semester,
+               (SELECT COUNT(*) FROM team_members tm WHERE tm.project_id = p.id) as member_count,
+               (SELECT COUNT(*) FROM project_applications pa WHERE pa.project_id = p.id) as application_count
         FROM projects p
         JOIN users u ON p.owner_id = u.id
         LEFT JOIN student_profiles sp ON u.id = sp.user_id
@@ -3964,14 +4009,86 @@ def admin_dashboard():
         )
         proj["technologies"] = [s["skill_name"] for s in skills_rows]
 
-    total_student_projects = get_count("SELECT COUNT(*) as count FROM projects")
-    open_projects_count = get_count("SELECT COUNT(*) as count FROM projects WHERE status = 'open'")
-    closed_projects_count = get_count("SELECT COUNT(*) as count FROM projects WHERE status = 'closed'")
+    total_student_projects = total_projects
+    open_projects_count = open_projects
+    closed_projects_count = closed_projects
     project_counts = {
         "all": total_student_projects,
         "open": open_projects_count,
         "closed": closed_projects_count
     }
+
+    # Live Recent Project Activity Feed (strictly derived from real DB rows)
+    recent_activity = []
+    for row in db.query_all(
+        """SELECT p.title as project_title, COALESCE(sp.name, u.email) as actor_name,
+                  p.created_at as occurred_at, p.status as detail
+           FROM projects p
+           JOIN users u ON p.owner_id = u.id
+           LEFT JOIN student_profiles sp ON u.id = sp.user_id
+           ORDER BY p.created_at DESC LIMIT 8"""
+    ):
+        recent_activity.append({
+            "type": "Project Created",
+            "badge_class": "badge-primary",
+            "actor": row["actor_name"],
+            "project_title": row["project_title"],
+            "detail": f"Status: {(row['detail'] or '').capitalize()}",
+            "occurred_at": row["occurred_at"],
+        })
+    for row in db.query_all(
+        """SELECT p.title as project_title, COALESCE(sp.name, u.email) as actor_name,
+                  a.status as detail, a.created_at as occurred_at
+           FROM project_applications a
+           JOIN projects p ON a.project_id = p.id
+           JOIN users u ON a.applicant_id = u.id
+           LEFT JOIN student_profiles sp ON u.id = sp.user_id
+           ORDER BY a.created_at DESC LIMIT 8"""
+    ):
+        recent_activity.append({
+            "type": "Application",
+            "badge_class": "badge-warning" if row["detail"] == "pending" else ("badge-success" if row["detail"] == "accepted" else "badge-danger"),
+            "actor": row["actor_name"],
+            "project_title": row["project_title"],
+            "detail": f"Status: {(row['detail'] or '').capitalize()}",
+            "occurred_at": row["occurred_at"],
+        })
+    for row in db.query_all(
+        """SELECT p.title as project_title, COALESCE(sp.name, u.email) as actor_name,
+                  i.status as detail, i.created_at as occurred_at
+           FROM invitations i
+           JOIN projects p ON i.project_id = p.id
+           JOIN users u ON i.recipient_id = u.id
+           LEFT JOIN student_profiles sp ON u.id = sp.user_id
+           ORDER BY i.created_at DESC LIMIT 8"""
+    ):
+        recent_activity.append({
+            "type": "Invitation",
+            "badge_class": "badge-warning" if row["detail"] == "pending" else ("badge-success" if row["detail"] == "accepted" else "badge-danger"),
+            "actor": row["actor_name"],
+            "project_title": row["project_title"],
+            "detail": f"Status: {(row['detail'] or '').capitalize()}",
+            "occurred_at": row["occurred_at"],
+        })
+    for row in db.query_all(
+        """SELECT p.title as project_title, COALESCE(sp.name, u.email) as actor_name,
+                  tm.role as detail, tm.joined_at as occurred_at
+           FROM team_members tm
+           JOIN projects p ON tm.project_id = p.id
+           JOIN users u ON tm.student_id = u.id
+           LEFT JOIN student_profiles sp ON u.id = sp.user_id
+           ORDER BY tm.joined_at DESC LIMIT 8"""
+    ):
+        recent_activity.append({
+            "type": "Team Membership",
+            "badge_class": "badge-success",
+            "actor": row["actor_name"],
+            "project_title": row["project_title"],
+            "detail": f"Role: {row['detail']}",
+            "occurred_at": row["occurred_at"],
+        })
+    recent_activity.sort(key=lambda item: str(item.get("occurred_at") or ""), reverse=True)
+    recent_activity = recent_activity[:15]
 
     return render_template(
         "admin/dashboard.html",
@@ -3985,7 +4102,8 @@ def admin_dashboard():
         total_student_projects=total_student_projects,
         project_counts=project_counts,
         project_search=project_search,
-        project_status=project_status
+        project_status=project_status,
+        recent_activity=recent_activity
     )
 
 @app.route("/admin/accounts/<int:user_id>/decide", methods=["POST"])
