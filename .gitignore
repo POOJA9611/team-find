@@ -11,10 +11,11 @@ build/
 dist/
 *.egg-info/
 
-# Local databases
+# Local databases & backups
 *.sqlite
 *.sqlite3
 *.db
+backups/
 
 # Node.js dependencies (e.g. from original team folder)
 node_modules/

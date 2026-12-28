@@ -1,6 +1,7 @@
 import logging
 import os
 import secrets
+from urllib.parse import unquote, urlparse
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -36,21 +37,97 @@ def _load_secret_key() -> str:
     return secrets.token_hex(32)
 
 
+def _load_mysql_settings() -> dict:
+    """Resolve MySQL connection settings from Railway URLs, Railway vars, or MYSQL_* env vars."""
+    raw_url = (
+        os.getenv("MYSQL_URL")
+        or os.getenv("MYSQL_PUBLIC_URL")
+        or os.getenv("DATABASE_URL")
+        or ""
+    ).strip()
+
+    parsed_host = parsed_port = parsed_user = parsed_password = parsed_db = None
+    if raw_url and raw_url.lower().startswith(("mysql://", "mysql+pymysql://")):
+        parsed = urlparse(raw_url)
+        parsed_host = parsed.hostname
+        parsed_port = parsed.port
+        parsed_user = unquote(parsed.username) if parsed.username else None
+        parsed_password = unquote(parsed.password) if parsed.password is not None else None
+        parsed_db = parsed.path.lstrip("/") if parsed.path and parsed.path != "/" else None
+
+    host = (
+        parsed_host
+        or os.getenv("MYSQLHOST")
+        or os.getenv("MYSQL_HOST")
+        or "localhost"
+    ).strip()
+    port_raw = (
+        (str(parsed_port) if parsed_port else "")
+        or os.getenv("MYSQLPORT")
+        or os.getenv("MYSQL_PORT")
+        or "3306"
+    ).strip()
+    try:
+        port = int(port_raw)
+    except ValueError:
+        port = 3306
+    user = (
+        parsed_user
+        or os.getenv("MYSQLUSER")
+        or os.getenv("MYSQL_USER")
+        or "root"
+    ).strip()
+    password = (
+        parsed_password
+        if parsed_password is not None
+        else (
+            os.getenv("MYSQLPASSWORD")
+            if os.getenv("MYSQLPASSWORD") is not None
+            else (os.getenv("MYSQL_PASSWORD") if os.getenv("MYSQL_PASSWORD") is not None else "")
+        )
+    )
+    database = (
+        parsed_db
+        or os.getenv("MYSQLDATABASE")
+        or os.getenv("MYSQL_DATABASE")
+        or os.getenv("MYSQL_DB")
+        or "student_project_finder"
+    ).strip()
+    return {
+        "host": host,
+        "port": port,
+        "user": user,
+        "password": password,
+        "database": database,
+    }
+
+
+_MYSQL_SETTINGS = _load_mysql_settings()
+_ENV_MODE = (os.getenv("FLASK_ENV") or os.getenv("APP_ENV") or "development").strip().lower()
+_IS_PRODUCTION = _ENV_MODE in ("production", "prod")
+
+
 class Config:
     SECRET_KEY = _load_secret_key()
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = "Lax"
     SESSION_COOKIE_SECURE = (
         os.getenv("SESSION_COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes", "on")
-        or (os.getenv("FLASK_ENV") or os.getenv("APP_ENV") or "").strip().lower() in ("production", "prod")
+        or _IS_PRODUCTION
     )
 
-    # MySQL Configuration
-    MYSQL_HOST = os.getenv("MYSQL_HOST", "localhost")
-    MYSQL_PORT = int(os.getenv("MYSQL_PORT", 3306))
-    MYSQL_USER = os.getenv("MYSQL_USER", "root")
-    MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
-    MYSQL_DB = os.getenv("MYSQL_DB") or os.getenv("MYSQL_DATABASE") or "student_project_finder"
+    # MySQL Configuration (supports standard MYSQL_*, Railway MYSQL*, and MYSQL_URL/DATABASE_URL)
+    DB_TYPE = os.getenv("DB_TYPE", "mysql").strip().lower()
+    MYSQL_HOST = _MYSQL_SETTINGS["host"]
+    MYSQL_PORT = _MYSQL_SETTINGS["port"]
+    MYSQL_USER = _MYSQL_SETTINGS["user"]
+    MYSQL_PASSWORD = _MYSQL_SETTINGS["password"]
+    MYSQL_DB = _MYSQL_SETTINGS["database"]
+    MYSQL_SSL = os.getenv("MYSQL_SSL", "").strip().lower() in ("1", "true", "yes", "on")
+    REQUIRE_MYSQL = (
+        os.getenv("REQUIRE_MYSQL", "").strip().lower() in ("1", "true", "yes", "on")
+        or _IS_PRODUCTION
+    )
 
     # Local SQLite Fallback Configuration
     BASE_DIR = os.path.abspath(os.path.dirname(__file__))

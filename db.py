@@ -57,45 +57,68 @@ class DatabaseManager:
             lines.append(line)
         return "\n".join(lines).strip()
 
+    def _mysql_connect_kwargs(self, include_db: bool = True, autocommit: bool = False, connect_timeout: int = 10) -> dict:
+        kwargs = {
+            "host": Config.MYSQL_HOST,
+            "port": Config.MYSQL_PORT,
+            "user": Config.MYSQL_USER,
+            "password": Config.MYSQL_PASSWORD,
+            "cursorclass": DictCursor,
+            "autocommit": autocommit,
+            "connect_timeout": connect_timeout,
+            "charset": "utf8mb4",
+        }
+        if include_db:
+            kwargs["database"] = Config.MYSQL_DB
+        if Config.MYSQL_SSL:
+            kwargs["ssl"] = {"ssl": True}
+        return kwargs
+
     def _test_connection(self):
+        if Config.DB_TYPE == "sqlite" and not Config.REQUIRE_MYSQL:
+            self.is_mysql = False
+            self.active_engine = "sqlite"
+            self.connection_error = "DB_TYPE=sqlite configured explicitly."
+            self._init_sqlite()
+            return
+
         mysql_connected = False
         try:
-            # Step 1: Connect to MySQL server (without specifying DB first to allow auto-creation if needed)
-            server_conn = pymysql.connect(
-                host=Config.MYSQL_HOST,
-                port=Config.MYSQL_PORT,
-                user=Config.MYSQL_USER,
-                password=Config.MYSQL_PASSWORD,
-                cursorclass=DictCursor,
-                autocommit=True,
-                connect_timeout=3
-            )
-            with server_conn.cursor() as cur:
-                cur.execute(
-                    f"CREATE DATABASE IF NOT EXISTS `{Config.MYSQL_DB}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-                )
-            server_conn.close()
+            # Step 1: Connect directly to the target MySQL database (works on managed MySQL
+            # hosts like Railway where users may not have global CREATE DATABASE privileges).
+            try:
+                conn = pymysql.connect(**self._mysql_connect_kwargs(include_db=True, autocommit=True, connect_timeout=10))
+                conn.close()
+            except pymysql.err.OperationalError as op_err:
+                if op_err.args and op_err.args[0] == 1049:
+                    # Database does not exist yet: create it and reconnect
+                    server_conn = pymysql.connect(**self._mysql_connect_kwargs(include_db=False, autocommit=True, connect_timeout=10))
+                    with server_conn.cursor() as cur:
+                        cur.execute(
+                            f"CREATE DATABASE IF NOT EXISTS `{Config.MYSQL_DB}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                        )
+                    server_conn.close()
+                    conn = pymysql.connect(**self._mysql_connect_kwargs(include_db=True, autocommit=True, connect_timeout=10))
+                    conn.close()
+                else:
+                    raise
 
-            # Step 2: Connect directly to the application database
-            conn = pymysql.connect(
-                host=Config.MYSQL_HOST,
-                port=Config.MYSQL_PORT,
-                user=Config.MYSQL_USER,
-                password=Config.MYSQL_PASSWORD,
-                database=Config.MYSQL_DB,
-                cursorclass=DictCursor,
-                autocommit=True,
-                connect_timeout=3
-            )
-            conn.close()
             mysql_connected = True
             self.is_mysql = True
             self.active_engine = "mysql"
             print(f"[+] Connected to MySQL database '{Config.MYSQL_DB}' on {Config.MYSQL_HOST}:{Config.MYSQL_PORT} successfully.")
         except Exception as e:
             self.is_mysql = False
-            self.active_engine = "sqlite"
             self.connection_error = str(e)
+            if Config.REQUIRE_MYSQL:
+                logger.critical(
+                    "MySQL connection failed in production/strict mode (%s:%s/%s): %s",
+                    Config.MYSQL_HOST, Config.MYSQL_PORT, Config.MYSQL_DB, e
+                )
+                raise RuntimeError(
+                    f"Production MySQL connection failed ({Config.MYSQL_HOST}:{Config.MYSQL_PORT}/{Config.MYSQL_DB}): {e}"
+                ) from e
+            self.active_engine = "sqlite"
             logger.warning(
                 "MySQL connection unavailable on %s:%s (%s). Activating SQLite fallback (%s).",
                 Config.MYSQL_HOST, Config.MYSQL_PORT, e, Config.SQLITE_PATH
@@ -105,7 +128,7 @@ class DatabaseManager:
             self._init_sqlite()
 
         if mysql_connected:
-            # Step 3: Initialize/verify MySQL schema separately so schema errors
+            # Step 2: Initialize/verify MySQL schema separately so schema errors
             # are reported clearly and never silently trigger a database switch.
             self._ensure_mysql_schema()
 
@@ -459,15 +482,7 @@ class DatabaseManager:
 
     def get_connection(self):
         if self.is_mysql:
-            return pymysql.connect(
-                host=Config.MYSQL_HOST,
-                port=Config.MYSQL_PORT,
-                user=Config.MYSQL_USER,
-                password=Config.MYSQL_PASSWORD,
-                database=Config.MYSQL_DB,
-                cursorclass=DictCursor,
-                autocommit=False
-            )
+            return pymysql.connect(**self._mysql_connect_kwargs(include_db=True, autocommit=False, connect_timeout=10))
         else:
             conn = sqlite3.connect(Config.SQLITE_PATH, timeout=10.0)
             conn.row_factory = sqlite3.Row

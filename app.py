@@ -13,6 +13,7 @@ from flask import (
     Flask, render_template, request, redirect, url_for,
     session, flash, abort, jsonify
 )
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
 from config import Config
 from db import db
@@ -31,6 +32,18 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 app.config.from_object(Config)
+# Respect X-Forwarded-* headers behind Railway / reverse proxy TLS termination
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+
+@app.route("/health")
+def health_check():
+    try:
+        db.query_one("SELECT 1 AS ok")
+        return jsonify({"status": "ok", "database": db.active_engine}), 200
+    except Exception as exc:
+        logger.error("Healthcheck failed: %s", type(exc).__name__)
+        return jsonify({"status": "error"}), 503
 
 
 @app.errorhandler(403)
@@ -2059,7 +2072,7 @@ def find_teammates(project_id):
 
             # Previous project experience (projects led or confirmed team memberships excluding this project)
             prev_projects = db.query_all(
-                """SELECT DISTINCT p.id, p.title, p.domain,
+                """SELECT DISTINCT p.id, p.title, p.domain, p.created_at,
                           CASE WHEN p.owner_id = %s THEN 'Lead' ELSE 'Member' END as exp_role
                    FROM projects p
                    LEFT JOIN team_members tm ON p.id = tm.project_id AND tm.student_id = %s
