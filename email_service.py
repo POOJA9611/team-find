@@ -1,12 +1,37 @@
 """
-Real SMTP Email Delivery Service for Student Project Finder & Originality Checker.
-Uses environment-configured SMTP settings (e.g., Gmail SMTP with App Password).
+Real Email Delivery Service for Student Project Finder & Originality Checker.
+Supports:
+  1. Brevo Transactional Email HTTPS API (BREVO_API_KEY over port 443; ideal for Railway Trial).
+  2. Standard SMTP (e.g., Gmail SMTP with App Password).
 Never hardcodes credentials, never logs OTPs/passwords, and never simulates success.
 """
+import json
 import os
 import smtplib
 import ssl
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
+
+
+def _get_brevo_settings() -> dict:
+    """Read optional Brevo HTTPS transactional email settings from environment variables."""
+    api_key = os.getenv("BREVO_API_KEY", "").strip()
+    sender_email = (
+        os.getenv("BREVO_SENDER_EMAIL", "")
+        or os.getenv("SMTP_SENDER_EMAIL", "")
+        or os.getenv("SMTP_USERNAME", "")
+        or os.getenv("ADMIN_EMAIL", "")
+    ).strip()
+    sender_name = (
+        os.getenv("BREVO_SENDER_NAME", "")
+        or os.getenv("SMTP_SENDER_NAME", "Student Project Finder Administration")
+    ).strip()
+    return {
+        "api_key": api_key,
+        "sender_email": sender_email,
+        "sender_name": sender_name or "Student Project Finder Administration",
+    }
 
 
 def _get_smtp_settings() -> dict:
@@ -39,7 +64,15 @@ def _get_smtp_settings() -> dict:
 
 
 def is_smtp_configured() -> tuple[bool, str | None]:
-    """Verify that mandatory SMTP settings are present and non-placeholder."""
+    """Verify that either Brevo HTTPS API or mandatory SMTP settings are present and non-placeholder."""
+    brevo = _get_brevo_settings()
+    if brevo["api_key"]:
+        if brevo["api_key"] in ("your_brevo_api_key_here",):
+            return False, "BREVO_API_KEY still contains a placeholder value."
+        if not brevo["sender_email"] or "@" not in brevo["sender_email"]:
+            return False, "BREVO_API_KEY is set, but SMTP_SENDER_EMAIL / BREVO_SENDER_EMAIL is missing."
+        return True, None
+
     cfg = _get_smtp_settings()
     missing = []
     if not cfg["server"]:
@@ -61,10 +94,42 @@ def is_smtp_configured() -> tuple[bool, str | None]:
     return True, None
 
 
+def _send_via_brevo(recipient_email: str, subject: str, body: str, brevo: dict) -> tuple[bool, str | None]:
+    """Deliver email via Brevo HTTPS v3 API (port 443)."""
+    payload = json.dumps({
+        "sender": {"name": brevo["sender_name"], "email": brevo["sender_email"]},
+        "to": [{"email": recipient_email.strip()}],
+        "subject": subject,
+        "textContent": body,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email",
+        data=payload,
+        method="POST",
+        headers={
+            "api-key": brevo["api_key"],
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "StudentProjectFinder/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if 200 <= resp.status < 300:
+                return True, None
+            return False, f"Email API returned unexpected HTTP status {resp.status}."
+    except urllib.error.HTTPError as http_err:
+        if http_err.code in (401, 403):
+            return False, "Brevo API authentication failed. Verify BREVO_API_KEY."
+        return False, f"Email API delivery failed (HTTP {http_err.code})."
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return False, f"Failed to reach email API over HTTPS ({type(exc).__name__})."
+
+
 def send_email(recipient_email: str, subject: str, body: str) -> tuple[bool, str | None]:
     """
-    Send a real email via SMTP.
-    Returns (True, None) on verified SMTP transmission or (False, error_message) on failure.
+    Send a real email via Brevo HTTPS API (when BREVO_API_KEY is configured) or SMTP.
+    Returns (True, None) on verified transmission or (False, error_message) on failure.
     """
     if not recipient_email or "@" not in recipient_email:
         return False, "Invalid recipient email address."
@@ -72,6 +137,10 @@ def send_email(recipient_email: str, subject: str, body: str) -> tuple[bool, str
     configured, err = is_smtp_configured()
     if not configured:
         return False, err
+
+    brevo = _get_brevo_settings()
+    if brevo["api_key"]:
+        return _send_via_brevo(recipient_email, subject, body, brevo)
 
     cfg = _get_smtp_settings()
     msg = EmailMessage()

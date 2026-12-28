@@ -33,6 +33,7 @@ def mock_smtp_delivery():
     fake_ctx.__exit__.return_value = False
 
     env_overrides = {
+        "BREVO_API_KEY": "",
         "SMTP_SERVER": "smtp.gmail.com",
         "SMTP_PORT": "587",
         "SMTP_USE_TLS": "true",
@@ -561,6 +562,33 @@ class TestEmailOtpAuth(unittest.TestCase):
             )
             self.assertIsNotNone(notif)
             self.assertIn("Email Notif Test Project", notif["message"])
+
+    def test_06_brevo_https_api_delivery(self):
+        import email_service
+        fake_resp = MagicMock()
+        fake_resp.status = 201
+        fake_resp.__enter__.return_value = fake_resp
+        fake_resp.__exit__.return_value = False
+
+        with patch.dict(
+            os.environ,
+            {
+                "BREVO_API_KEY": "xkeysib-test-key",
+                "SMTP_SENDER_EMAIL": "sender@college.edu",
+                "SMTP_SENDER_NAME": "Student Project Finder Administration",
+            },
+            clear=False,
+        ), patch("email_service.urllib.request.urlopen", return_value=fake_resp) as mock_open:
+            ok_cfg, err_cfg = email_service.is_smtp_configured()
+            self.assertTrue(ok_cfg)
+            self.assertIsNone(err_cfg)
+
+            sent_ok, send_err = email_service.send_otp_email("student@gmail.com", "123456")
+            self.assertTrue(sent_ok)
+            self.assertIsNone(send_err)
+            req_obj = mock_open.call_args[0][0]
+            self.assertEqual(req_obj.full_url, "https://api.brevo.com/v3/smtp/email")
+            self.assertIn(b"123456", req_obj.data)
 
 
 if __name__ == "__main__":
