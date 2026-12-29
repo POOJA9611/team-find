@@ -719,13 +719,13 @@ def admin_login():
             return render_template("admin/login.html"), 429
 
         if not email or not password:
-            flash("Please enter both administrator email and password.", "error")
+            flash("Please enter both administrator email/username and password.", "error")
             return render_template("admin/login.html")
 
         user = db.query_one("SELECT * FROM users WHERE LOWER(email) = %s OR LOWER(username) = %s", (email, email))
         if not user or not check_password_hash(user["password_hash"], password):
             _check_rate_limit("admin_login", rate_key, max_attempts=15, window_seconds=300, record=True)
-            flash("Invalid administrator credentials. Please verify your email and password.", "error")
+            flash("Invalid administrator credentials. Please verify your email/username and password.", "error")
             return render_template("admin/login.html")
 
         user_role = (user.get("role") or "").strip().lower()

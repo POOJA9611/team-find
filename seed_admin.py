@@ -48,7 +48,7 @@ def setup_admin(email=None, password=None, reset_password=False):
         "SELECT id, email, role, status, username FROM users WHERE LOWER(email) = %s",
         (target_email,)
     )
-    default_username = target_email.split("@")[0]
+    default_username = (os.getenv("ADMIN_USERNAME", "") or "").strip() or target_email.split("@")[0]
 
     if existing:
         existing_role = (existing.get("role") or "").strip().lower()
