@@ -705,17 +705,28 @@ def seed_demo():
                 (uid, msg)
             )
 
-    # Varshitha R: Invitation from Maya Patel to Smart Campus Event Navigator (matches HTML, CSS, JavaScript, UI/UX)
+    def _ensure_member(pid, uid):
+        existing_tm = db.query_one(
+            "SELECT id FROM team_members WHERE project_id = %s AND student_id = %s",
+            (pid, uid)
+        )
+        if not existing_tm:
+            db.execute(
+                "INSERT INTO team_members (project_id, student_id, role) VALUES (%s, %s, 'Member')",
+                (pid, uid)
+            )
+
+    # Varshitha R: Accepted invitation from Maya Patel to Smart Campus Event Navigator (matches HTML, CSS, JavaScript, UI/UX)
     p2 = db.query_one("SELECT id, title FROM projects WHERE title LIKE '%Smart Campus Event Navigator%'")
     if p2:
         existing_inv = db.query_one(
-            "SELECT id FROM invitations WHERE project_id = %s AND recipient_id = %s",
+            "SELECT id, status FROM invitations WHERE project_id = %s AND recipient_id = %s",
             (p2["id"], varshitha_id)
         )
         if not existing_inv:
             db.execute(
-                """INSERT INTO invitations (project_id, sender_id, recipient_id, message, status)
-                   VALUES (%s, %s, %s, %s, 'pending')""",
+                """INSERT INTO invitations (project_id, sender_id, recipient_id, message, status, decided_at)
+                   VALUES (%s, %s, %s, %s, 'accepted', CURRENT_TIMESTAMP)""",
                 (
                     p2["id"],
                     maya_id,
@@ -723,22 +734,28 @@ def seed_demo():
                     "Your HTML, CSS, JavaScript, UI Design, and Figma skills are a strong match for our Smart Campus Event Navigator frontend!"
                 )
             )
-            _ensure_notification(
-                varshitha_id,
-                f"You have received an invitation from Maya Patel to join project '{p2['title']}'."
+        elif existing_inv.get("status") != "accepted":
+            db.execute(
+                "UPDATE invitations SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
+                (existing_inv["id"],)
             )
+        _ensure_member(p2["id"], varshitha_id)
+        _ensure_notification(
+            varshitha_id,
+            f"You accepted the invitation from Maya Patel and joined project '{p2['title']}'."
+        )
 
-    # Varshitha R: Application to Kavya Nair's Decentralized Academic Credential Verification (matches JavaScript)
+    # Varshitha R: Accepted application to Kavya Nair's Decentralized Academic Credential Verification (matches JavaScript)
     p5 = db.query_one("SELECT id, title FROM projects WHERE title LIKE '%Decentralized Academic Credential%'")
     if p5:
         existing_app = db.query_one(
-            "SELECT id FROM project_applications WHERE project_id = %s AND applicant_id = %s",
+            "SELECT id, status FROM project_applications WHERE project_id = %s AND applicant_id = %s",
             (p5["id"], varshitha_id)
         )
         if not existing_app:
             db.execute(
-                """INSERT INTO project_applications (project_id, applicant_id, owner_id, message, status)
-                   VALUES (%s, %s, %s, %s, 'pending')""",
+                """INSERT INTO project_applications (project_id, applicant_id, owner_id, message, status, decided_at)
+                   VALUES (%s, %s, %s, %s, 'accepted', CURRENT_TIMESTAMP)""",
                 (
                     p5["id"],
                     varshitha_id,
@@ -746,22 +763,28 @@ def seed_demo():
                     "I would love to design and build the JavaScript verification portal and UI/UX flows using Figma, HTML, and CSS."
                 )
             )
-            _ensure_notification(
-                kavya_id,
-                f"Varshitha R applied to join your project '{p5['title']}'."
+        elif existing_app.get("status") != "accepted":
+            db.execute(
+                "UPDATE project_applications SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
+                (existing_app["id"],)
             )
+        _ensure_member(p5["id"], varshitha_id)
+        _ensure_notification(
+            varshitha_id,
+            f"Your application to join project '{p5['title']}' has been accepted!"
+        )
 
-    # Thanushree R: Invitation from Liam Davis to Hospital Patient Health Triage (matches Python, Pandas)
+    # Thanushree R: Accepted invitation from Liam Davis to Hospital Patient Health Triage (matches Python, Pandas)
     p6 = db.query_one("SELECT id, title FROM projects WHERE title LIKE '%Hospital Patient Health Triage%'")
     if p6:
         existing_inv = db.query_one(
-            "SELECT id FROM invitations WHERE project_id = %s AND recipient_id = %s",
+            "SELECT id, status FROM invitations WHERE project_id = %s AND recipient_id = %s",
             (p6["id"], thanushree_id)
         )
         if not existing_inv:
             db.execute(
-                """INSERT INTO invitations (project_id, sender_id, recipient_id, message, status)
-                   VALUES (%s, %s, %s, %s, 'pending')""",
+                """INSERT INTO invitations (project_id, sender_id, recipient_id, message, status, decided_at)
+                   VALUES (%s, %s, %s, %s, 'accepted', CURRENT_TIMESTAMP)""",
                 (
                     p6["id"],
                     liam_id,
@@ -769,22 +792,28 @@ def seed_demo():
                     "Your Python, Pandas, Data Analysis, and Visualization skills fit our Hospital Patient Health Triage analytics pipeline!"
                 )
             )
-            _ensure_notification(
-                thanushree_id,
-                f"You have received an invitation from Liam Davis to join project '{p6['title']}'."
+        elif existing_inv.get("status") != "accepted":
+            db.execute(
+                "UPDATE invitations SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
+                (existing_inv["id"],)
             )
+        _ensure_member(p6["id"], thanushree_id)
+        _ensure_notification(
+            thanushree_id,
+            f"You accepted the invitation from Liam Davis and joined project '{p6['title']}'."
+        )
 
-    # Thanushree R: Application to Alex Chen's AI Resume Screening & Ranking Engine (matches Python, MySQL)
+    # Thanushree R: Accepted application to Alex Chen's AI Resume Screening & Ranking Engine (matches Python, MySQL)
     p1 = db.query_one("SELECT id, title FROM projects WHERE title LIKE '%AI Resume Screening%'")
     if p1:
         existing_app = db.query_one(
-            "SELECT id FROM project_applications WHERE project_id = %s AND applicant_id = %s",
+            "SELECT id, status FROM project_applications WHERE project_id = %s AND applicant_id = %s",
             (p1["id"], thanushree_id)
         )
         if not existing_app:
             db.execute(
-                """INSERT INTO project_applications (project_id, applicant_id, owner_id, message, status)
-                   VALUES (%s, %s, %s, %s, 'pending')""",
+                """INSERT INTO project_applications (project_id, applicant_id, owner_id, message, status, decided_at)
+                   VALUES (%s, %s, %s, %s, 'accepted', CURRENT_TIMESTAMP)""",
                 (
                     p1["id"],
                     thanushree_id,
@@ -792,10 +821,16 @@ def seed_demo():
                     "I can contribute with Python, MySQL database design, and data visualization for the candidate ranking dashboard."
                 )
             )
-            _ensure_notification(
-                alex_id,
-                f"Thanushree R applied to join your project '{p1['title']}'."
+        elif existing_app.get("status") != "accepted":
+            db.execute(
+                "UPDATE project_applications SET status = 'accepted', decided_at = CURRENT_TIMESTAMP WHERE id = %s",
+                (existing_app["id"],)
             )
+        _ensure_member(p1["id"], thanushree_id)
+        _ensure_notification(
+            thanushree_id,
+            f"Your application to join project '{p1['title']}' has been accepted!"
+        )
 
     print(f"[+] Successfully seeded {len(projects_data)} projects (10 Active Student Projects + 10 Reality Checker Projects).")
     print("==============================================================================")
