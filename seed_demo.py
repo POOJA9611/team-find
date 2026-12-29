@@ -29,11 +29,11 @@ def seed_demo():
     else:
         print(f"[+] Existing account preserved for: {demo_admin_email} (role: {admin.get('role')})")
 
-    print("[*] Seeding 15 student profiles (Approved, Pending, and Rejected)...")
+    print("[*] Seeding 16 student profiles (Approved, Pending, and Rejected)...")
     student_pw = generate_password_hash("Student@2026")
 
     students = [
-        # --- 10 APPROVED STUDENTS ---
+        # --- 11 APPROVED STUDENTS ---
         {
             "name": "Alex Chen",
             "email": "alex@student.edu",
@@ -232,6 +232,20 @@ def seed_demo():
             "interests": "Bioinformatics, Genomics, Python",
             "skills": ["BioPython", "R", "Perl"],
             "status": "rejected"
+        },
+        {
+            "name": "Varshitha R",
+            "email": "varshitha@student.edu",
+            "username": "varshitha_r",
+            "register_number": "U18GH24S0151",
+            "password": student_pw,
+            "department": "BCA",
+            "semester": 6,
+            "section": "A",
+            "bio": "Student focused on UI/UX & Frontend Design, responsive web interfaces, and Figma prototyping.",
+            "interests": "UI/UX & Frontend Design",
+            "skills": ["HTML", "CSS", "JavaScript", "UI Design", "Figma"],
+            "status": "approved"
         }
     ]
 
@@ -275,7 +289,7 @@ def seed_demo():
                     (uid, clean_skill)
                 )
 
-    print(f"[+] Successfully seeded {len(students)} student accounts (10 Approved, 3 Pending, 2 Rejected).")
+    print(f"[+] Successfully seeded {len(students)} student accounts (11 Approved, 3 Pending, 2 Rejected).")
 
     # -------------------------------------------------------------------------
     # 20 COMPREHENSIVE PROJECTS
