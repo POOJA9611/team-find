@@ -29,11 +29,11 @@ def seed_demo():
     else:
         print(f"[+] Existing account preserved for: {demo_admin_email} (role: {admin.get('role')})")
 
-    print("[*] Seeding 16 student profiles (Approved, Pending, and Rejected)...")
+    print("[*] Seeding 17 student profiles (Approved, Pending, and Rejected)...")
     student_pw = generate_password_hash("Student@2026")
 
     students = [
-        # --- 11 APPROVED STUDENTS ---
+        # --- 12 APPROVED STUDENTS ---
         {
             "name": "Alex Chen",
             "email": "alex@student.edu",
@@ -246,6 +246,20 @@ def seed_demo():
             "interests": "UI/UX & Frontend Design",
             "skills": ["HTML", "CSS", "JavaScript", "UI Design", "Figma"],
             "status": "approved"
+        },
+        {
+            "name": "Thanushree R",
+            "email": "thanushree@student.edu",
+            "username": "thanushree_r",
+            "register_number": "U18GH24S0152",
+            "password": student_pw,
+            "department": "BCA",
+            "semester": 6,
+            "section": "A",
+            "bio": "Student focused on Data Analytics, Python backends, MySQL databases, and interactive web UI.",
+            "interests": "Data Analytics, Python, Frontend Development",
+            "skills": ["Python", "Pandas", "MySQL", "Data Analysis", "Visualization", "CSS", "JavaScript"],
+            "status": "approved"
         }
     ]
 
@@ -289,7 +303,7 @@ def seed_demo():
                     (uid, clean_skill)
                 )
 
-    print(f"[+] Successfully seeded {len(students)} student accounts (11 Approved, 3 Pending, 2 Rejected).")
+    print(f"[+] Successfully seeded {len(students)} student accounts (12 Approved, 3 Pending, 2 Rejected).")
 
     # -------------------------------------------------------------------------
     # 20 COMPREHENSIVE PROJECTS
@@ -676,16 +690,124 @@ def seed_demo():
                 (p4["id"], rohan_id, vikram_id, "Would you like to build the time-series analytics backend for our microgrid project?")
             )
 
+    # Seed matching invitations & applications for Varshitha R and Thanushree R
+    varshitha_id = student_ids["varshitha@student.edu"]
+    thanushree_id = student_ids["thanushree@student.edu"]
+
+    def _ensure_notification(uid, msg):
+        existing_n = db.query_one(
+            "SELECT id FROM notifications WHERE user_id = %s AND message = %s",
+            (uid, msg)
+        )
+        if not existing_n:
+            db.execute(
+                "INSERT INTO notifications (user_id, message, is_read) VALUES (%s, %s, 0)",
+                (uid, msg)
+            )
+
+    # Varshitha R: Invitation from Maya Patel to Smart Campus Event Navigator (matches HTML, CSS, JavaScript, UI/UX)
+    p2 = db.query_one("SELECT id, title FROM projects WHERE title LIKE '%Smart Campus Event Navigator%'")
+    if p2:
+        existing_inv = db.query_one(
+            "SELECT id FROM invitations WHERE project_id = %s AND recipient_id = %s",
+            (p2["id"], varshitha_id)
+        )
+        if not existing_inv:
+            db.execute(
+                """INSERT INTO invitations (project_id, sender_id, recipient_id, message, status)
+                   VALUES (%s, %s, %s, %s, 'pending')""",
+                (
+                    p2["id"],
+                    maya_id,
+                    varshitha_id,
+                    "Your HTML, CSS, JavaScript, UI Design, and Figma skills are a strong match for our Smart Campus Event Navigator frontend!"
+                )
+            )
+            _ensure_notification(
+                varshitha_id,
+                f"You have received an invitation from Maya Patel to join project '{p2['title']}'."
+            )
+
+    # Varshitha R: Application to Kavya Nair's Decentralized Academic Credential Verification (matches JavaScript)
+    p5 = db.query_one("SELECT id, title FROM projects WHERE title LIKE '%Decentralized Academic Credential%'")
+    if p5:
+        existing_app = db.query_one(
+            "SELECT id FROM project_applications WHERE project_id = %s AND applicant_id = %s",
+            (p5["id"], varshitha_id)
+        )
+        if not existing_app:
+            db.execute(
+                """INSERT INTO project_applications (project_id, applicant_id, owner_id, message, status)
+                   VALUES (%s, %s, %s, %s, 'pending')""",
+                (
+                    p5["id"],
+                    varshitha_id,
+                    kavya_id,
+                    "I would love to design and build the JavaScript verification portal and UI/UX flows using Figma, HTML, and CSS."
+                )
+            )
+            _ensure_notification(
+                kavya_id,
+                f"Varshitha R applied to join your project '{p5['title']}'."
+            )
+
+    # Thanushree R: Invitation from Liam Davis to Hospital Patient Health Triage (matches Python, Pandas)
+    p6 = db.query_one("SELECT id, title FROM projects WHERE title LIKE '%Hospital Patient Health Triage%'")
+    if p6:
+        existing_inv = db.query_one(
+            "SELECT id FROM invitations WHERE project_id = %s AND recipient_id = %s",
+            (p6["id"], thanushree_id)
+        )
+        if not existing_inv:
+            db.execute(
+                """INSERT INTO invitations (project_id, sender_id, recipient_id, message, status)
+                   VALUES (%s, %s, %s, %s, 'pending')""",
+                (
+                    p6["id"],
+                    liam_id,
+                    thanushree_id,
+                    "Your Python, Pandas, Data Analysis, and Visualization skills fit our Hospital Patient Health Triage analytics pipeline!"
+                )
+            )
+            _ensure_notification(
+                thanushree_id,
+                f"You have received an invitation from Liam Davis to join project '{p6['title']}'."
+            )
+
+    # Thanushree R: Application to Alex Chen's AI Resume Screening & Ranking Engine (matches Python, MySQL)
+    p1 = db.query_one("SELECT id, title FROM projects WHERE title LIKE '%AI Resume Screening%'")
+    if p1:
+        existing_app = db.query_one(
+            "SELECT id FROM project_applications WHERE project_id = %s AND applicant_id = %s",
+            (p1["id"], thanushree_id)
+        )
+        if not existing_app:
+            db.execute(
+                """INSERT INTO project_applications (project_id, applicant_id, owner_id, message, status)
+                   VALUES (%s, %s, %s, %s, 'pending')""",
+                (
+                    p1["id"],
+                    thanushree_id,
+                    alex_id,
+                    "I can contribute with Python, MySQL database design, and data visualization for the candidate ranking dashboard."
+                )
+            )
+            _ensure_notification(
+                alex_id,
+                f"Thanushree R applied to join your project '{p1['title']}'."
+            )
+
     print(f"[+] Successfully seeded {len(projects_data)} projects (10 Active Student Projects + 10 Reality Checker Projects).")
     print("==============================================================================")
     print("  ACADEMIC PORTAL POPULATION SUMMARY:")
     print("  - Admin Account:")
     print(f"      {demo_admin_email} (password managed via .env / never printed)")
-    print("  - 15 Students (Password for all: Student@2026):")
-    print("      Approved (10):")
+    print("  - 17 Students (Password for all: Student@2026):")
+    print("      Approved (12):")
     print("        alex@student.edu, maya@student.edu, liam@student.edu, pooja@student.edu,")
     print("        aarav.sharma@student.edu, ananya.iyer@student.edu, rohan.kulkarni@student.edu,")
-    print("        sneha.reddy@student.edu, kavya.nair@student.edu, vikram.malhotra@student.edu")
+    print("        sneha.reddy@student.edu, kavya.nair@student.edu, vikram.malhotra@student.edu,")
+    print("        varshitha@student.edu, thanushree@student.edu")
     print("      Pending (3) [View & Approve in Admin Dashboard]:")
     print("        john.pending@student.edu, divya.menon@student.edu, karthik.verma@student.edu")
     print("      Rejected (2) [View in Admin Dashboard Under 'Rejected']: ")
